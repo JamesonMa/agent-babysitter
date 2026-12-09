@@ -1,0 +1,136 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, writeFileSync, mkdirSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { readState } from './state.mjs'
+import * as stateModule from './state.mjs'
+
+test('reads sessions and approvals', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'baby-'))
+  mkdirSync(join(dir, 'logs'))
+  writeFileSync(join(dir, 'sessions.json'), JSON.stringify({
+    ses_a: { id: 'ses_a', name: 'alpha', provider: 'claude', status: 'running',
+      model: 'sonnet', cwd: 'C:/x', updated_at: '2026-12-06T00:00:00Z', turns: 2,
+      exit_code: null, last_message: 'hi', error: null, pending_approval_id: null },
+  }))
+  writeFileSync(join(dir, 'approvals.json'), JSON.stringify({
+    apr_1: { approval_id: 'apr_1', session_id: 'ses_a', status: 'pending',
+      reason: 'Force push', payload: { prompt: 'git push --force', provider: 'claude', cwd: 'C:/x' },
+      created_at: '2026-12-06T00:00:00Z' },
+  }))
+  const s = await readState(dir)
+  assert.equal(s.sessions[0].name, 'alpha')
+  assert.equal(s.approvals[0].reason, 'Force push')
+  assert.equal(s.approvals[0].prompt, 'git push --force')
+  assert.equal(s.approvals[0].approvalId, 'apr_1')
+  assert.equal(s.counts.running, 1)
+})
+
+test('unicode names survive', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'baby-'))
+  writeFileSync(join(dir, 'sessions.json'), JSON.stringify({
+    ses_u: { id: 'ses_u', name: '分析器 🚀', provider: 'mock', status: 'completed' },
+  }))
+  assert.equal((await readState(dir)).sessions[0].name, '分析器 🚀')
+})
+
+test('missing and corrupt files give an empty board', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'baby-'))
+  assert.deepEqual((await readState(dir)).sessions, [])
+  writeFileSync(join(dir, 'sessions.json'), '{not json')
+  assert.deepEqual((await readState(dir)).sessions, [])
+})
+
+test('last message falls back to the log tail', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'baby-'))
+  mkdirSync(join(dir, 'logs'))
+  writeFileSync(join(dir, 'sessions.json'), JSON.stringify({
+    ses_b: { id: 'ses_b', name: 'beta', provider: 'mock', status: 'completed', last_message: '' },
+  }))
+  writeFileSync(join(dir, 'logs', 'ses_b.jsonl'),
+    JSON.stringify({ kind: 'assistant', text: 'fallback text' }) + '\n')
+  assert.equal((await readState(dir)).sessions[0].lastMessage, 'fallback text')
+})
+
+test('session mode is exposed to the board', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'baby-'))
+  writeFileSync(join(dir, 'sessions.json'), JSON.stringify({
+    ses_m: { id: 'ses_m', provider: 'claude', status: 'running', mode: 'plan' },
+  }))
+  assert.equal((await readState(dir)).sessions[0].mode, 'plan')
+})
+
+test('log tail returns the last text events', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'baby-'))
+  mkdirSync(join(dir, 'logs'))
+  const lines = [
+    { ts: '1', kind: 'prompt', text: 'hello' },
+    { ts: '2', kind: 'system', text: '' },
+    { ts: '3', kind: 'assistant', text: 'working' },
+    { ts: '4', kind: 'stderr', text: 'warn' },
+  ]
+  writeFileSync(join(dir, 'logs', 'ses_l.jsonl'),
+    lines.map(line => JSON.stringify(line)).join('\n') + '\n')
+  assert.equal(typeof stateModule.readLogLines, 'function', 'readLogLines is exported')
+  const tail = stateModule.readLogLines(dir, 'ses_l', 3)
+  assert.deepEqual(tail.map(line => line.kind), ['prompt', 'assistant', 'stderr'])
+  assert.deepEqual(tail.map(line => line.text), ['hello', 'working', 'warn'])
+})
+
+test('a zero log tail returns nothing', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'baby-'))
+  mkdirSync(join(dir, 'logs'))
+  writeFileSync(join(dir, 'logs', 'ses_z.jsonl'),
+    JSON.stringify({ ts: '1', kind: 'assistant', text: 'only line' }) + '\n')
+  assert.deepEqual(stateModule.readLogLines(dir, 'ses_z', 0), [])
+})
+
+test('exposes decidedAt and note on approvals', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'baby-'))
+  writeFileSync(join(dir, 'approvals.json'), JSON.stringify({
+    apr_d: {
+      approval_id: 'apr_d', session_id: 'ses_d', status: 'approved',
+      reason: 'Risky reset', payload: { prompt: 'git reset --hard', provider: 'mock', cwd: 'C:/x' },
+      created_at: '2026-12-06T00:00:00Z', decided_at: '2026-12-06T00:01:00Z',
+      note: 'User approved',
+    },
+  }))
+  const s = await readState(dir)
+  assert.equal(s.approvals[0].decidedAt, '2026-12-06T00:01:00Z')
+  assert.equal(s.approvals[0].note, 'User approved')
+})
+
+test('reconciles waiting_approval sessions whose approval is already decided', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'baby-'))
+  writeFileSync(join(dir, 'sessions.json'), JSON.stringify({
+    ses_1: {
+      id: 'ses_1', provider: 'mock', status: 'waiting_approval',
+      pending_approval_id: 'apr_1', error: 'Needs approval',
+    },
+    ses_2: {
+      id: 'ses_2', provider: 'mock', status: 'waiting_approval',
+      pending_approval_id: 'apr_2', error: 'Needs approval',
+    },
+  }))
+  writeFileSync(join(dir, 'approvals.json'), JSON.stringify({
+    apr_1: {
+      approval_id: 'apr_1', session_id: 'ses_1', status: 'approved',
+      reason: 'Risky', payload: { prompt: 'x' }, created_at: '2026-12-06T00:00:00Z',
+    },
+    apr_2: {
+      approval_id: 'apr_2', session_id: 'ses_2', status: 'denied',
+      reason: 'Risky', payload: { prompt: 'y' }, created_at: '2026-12-06T00:00:00Z',
+    },
+  }))
+  const s = await readState(dir)
+  const byId = new Map(s.sessions.map(r => [r.id, r]))
+  assert.equal(byId.get('ses_1').status, 'queued')
+  assert.equal(byId.get('ses_1').pendingApprovalId, null)
+  assert.equal(byId.get('ses_1').error, null)
+  assert.equal(byId.get('ses_2').status, 'stopped')
+  assert.equal(byId.get('ses_2').pendingApprovalId, null)
+  assert.equal(s.counts.waiting_approval ?? 0, 0)
+  assert.equal(s.counts.queued, 1)
+  assert.equal(s.counts.stopped, 1)
+})

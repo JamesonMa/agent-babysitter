@@ -1,0 +1,13 @@
+{
+  "name": "agent-babysitter",
+  "displayName": "Agent Babysitter",
+  "version": "1.0.0",
+  "description": "Headlessly spawn, monitor, prompt, switch models/modes, discover existing sessions, and gate risky approvals across Claude Code, Codex, and OpenCode — with a live Background Agents control board.",
+  "author": "JamesonMa",
+  "repository": "https://github.com/JamesonMa/agent-babysitter",
+  "suggestedPrompts": [
+    "Discover all my recent Claude Code, Codex, and OpenCode sessions and summarize their status",
+    "Spawn a batch of Claude Code and Codex workers to analyze or refactor tasks concurrently",
+    "Check pending risky approvals and active babysitter sessions"
+  ]
+}

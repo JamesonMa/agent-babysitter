@@ -1,0 +1,10 @@
+{
+  "$schema": "https://anthropic.com/claude-code/plugin.schema.json",
+  "name": "agent-babysitter",
+  "version": "1.0.0",
+  "description": "Headlessly spawn, monitor, prompt, switch models/modes, discover sessions, and gate risky approvals across Claude Code, Codex, and OpenCode.",
+  "skills": [
+    "./"
+  ],
+  "types": "./types/index.d.ts"
+}

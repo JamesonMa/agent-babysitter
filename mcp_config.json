@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "agent-babysitter": {
+      "command": "python",
+      "args": [
+        "server/babysitter_mcp.py"
+      ],
+      "env": {
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUNBUFFERED": "1"
+      }
+    }
+  }
+}
