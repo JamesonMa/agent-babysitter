@@ -23,12 +23,26 @@
           </svg>
         </span>
         <h1 class="title">Background Agents</h1>
+        <span class="version-tag" id="version-tag" title="Agent Babysitter version"></span>
       </div>
       <div class="header-controls">
         <span class="live" id="live" role="status" title="Updates automatically every 2s">
           <span class="live-dot" aria-hidden="true"></span>
           <span id="live-label">Live</span>
         </span>
+        <button class="icon-btn" id="btn-density" type="button" title="Toggle compact density" aria-label="Toggle compact density">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="4" y1="7" x2="20" y2="7"></line>
+            <line x1="4" y1="12" x2="20" y2="12"></line>
+            <line x1="4" y1="17" x2="20" y2="17"></line>
+          </svg>
+        </button>
+        <button class="icon-btn" id="btn-theme" type="button" title="Toggle light / dark theme" aria-label="Toggle theme">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"></path>
+          </svg>
+        </button>
         <button class="icon-btn" id="btn-refresh" type="button" title="Refresh now" aria-label="Refresh now">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M21 12a9 9 0 1 1-2.64-6.36"></path>
@@ -50,6 +64,17 @@
         </div>
       </div>
       <div class="kpis" id="kpis"></div>
+    </div>
+
+    <div class="update-banner hidden" id="update-banner" role="region" aria-label="Software update">
+      <div class="update-banner-text">
+        <span aria-hidden="true">↑</span>
+        <span id="update-banner-msg"></span>
+      </div>
+      <div class="actions">
+        <button class="btn primary" id="btn-install-update" type="button">Install update</button>
+        <button class="btn ghost" id="btn-dismiss-update" type="button" aria-label="Dismiss update">×</button>
+      </div>
     </div>
 
     <div class="banner-warn hidden" id="approval-banner" role="region" aria-label="Pending approvals">
@@ -96,12 +121,9 @@
   <section class="decisions-wrap hidden" id="decisions-wrap"></section>
 
   <details class="legend">
-    <summary>What each mode runs per CLI</summary>
-    <table class="legend-table">
-      <thead><tr><th>Mode</th><th>Claude Code</th><th>Codex</th><th>OpenCode</th></tr></thead>
-      <tbody id="legend-body"></tbody>
-    </table>
-    <p class="legend-note">OpenCode has only two per-run knobs: <code>--agent plan|build</code> and <code>--auto</code>, and its defaults already allow outside-project access. So <code>manual</code> and <code>edits</code> do not exist for it — they are shown as unavailable instead of pretending.</p>
+    <summary>Modes, providers, and install hints</summary>
+    <div class="legend-providers" id="legend-body"></div>
+    <p class="legend-note">Shortcuts: <code>/</code> search · <code>1</code>/<code>2</code>/<code>3</code> tabs · <code>j</code>/<code>k</code> move · <code>a</code>/<code>d</code> approve/deny · <code>r</code> refresh · <code>Esc</code> close. Modes a provider cannot express are shown as unavailable instead of pretending.</p>
   </details>
 </div>
 

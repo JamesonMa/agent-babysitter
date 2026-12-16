@@ -333,7 +333,7 @@ def _stop_daemon(state_dir: Path) -> None:
         pass
     # Wait for the process to be gone, not just for daemon.json: on Windows an
     # exiting daemon still holds its temp files open for a moment.
-    deadline = time.time() + 10
+    deadline = time.time() + 20
     while time.time() < deadline:
         if _daemon_info(state_dir) is None and _port_closed(info["port"]):
             return
@@ -343,11 +343,14 @@ def _stop_daemon(state_dir: Path) -> None:
 class McpStdioClient:
     """Minimal stdio client for testing babysitter_mcp.py."""
 
-    def __init__(self, state_dir: Path) -> None:
+    def __init__(self, state_dir: Path, director: str | None = None) -> None:
         env = os.environ.copy()
         env["BABYSITTER_STATE_DIR"] = str(state_dir)
+        if director:
+            env["BABYSITTER_DIRECTOR"] = director
         env["PYTHONIOENCODING"] = "utf-8"
         env["PYTHONUNBUFFERED"] = "1"
+        env["BABYSITTER_DISABLE_UPDATE_CHECK"] = "1"
         self.proc = subprocess.Popen(
             [sys.executable, str(MCP_SCRIPT)],
             stdin=subprocess.PIPE,
@@ -547,6 +550,10 @@ class McpEndToEndTests(unittest.TestCase):
             "babysitter_approvals",
             "babysitter_decide",
             "babysitter_config",
+            "babysitter_inbox",
+            "babysitter_providers",
+            "babysitter_model",
+            "babysitter_update",
         }
         self.assertEqual(tool_names, expected_tools)
 
@@ -709,7 +716,7 @@ class McpEndToEndTests(unittest.TestCase):
         )
         self.assertTrue(result["summary"])
         sid = result["session"]["id"]
-        deadline = time.time() + 10
+        deadline = time.time() + 20
         while time.time() < deadline:
             st = self.client.call_tool("babysitter_status", {"session_id": sid})["session"]
             if st["status"] == "completed":

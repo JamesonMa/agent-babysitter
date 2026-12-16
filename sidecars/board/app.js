@@ -10,45 +10,61 @@ const CHIP = {
   completed: 'done', failed: 'failed', stopped: 'stopped',
 }
 
-// One vocabulary across the three CLIs; these are the flags the next turn runs.
+// One vocabulary across the CLIs; per-provider flags come from the daemon's
+// providers.json catalog (single source of truth in server/providers.py).
 const MODES = ['default', 'plan', 'manual', 'edits', 'auto']
-const FLAGS = {
-  claude: {
-    default: 'no flag (your settings decide)',
-    plan: '--permission-mode plan',
-    manual: '--permission-mode default',
-    edits: '--permission-mode acceptEdits',
-    auto: '--permission-mode auto',
+
+const FALLBACK_CATALOG = [
+  {
+    name: 'claude', display_name: 'Claude Code', modes: ['default', 'plan', 'manual', 'edits', 'auto'],
+    default_mode: 'edits', install_hint: 'npm install -g @anthropic-ai/claude-code',
+    mode_flags: {
+      default: [], plan: ['--permission-mode', 'plan'], manual: ['--permission-mode', 'default'],
+      edits: ['--permission-mode', 'acceptEdits'], auto: ['--permission-mode', 'auto'],
+    },
+    models: { backend: 'anthropic', tiers: { cheap: 'haiku', standard: 'sonnet', frontier: null }, known: ['haiku', 'sonnet', 'opus'], frontier: { owner: 'director', delegate_model: 'm4' } },
   },
-  codex: {
-    default: 'no flag (uses ~/.codex/config.toml)',
-    plan: '-s read-only',
-    manual: '-s workspace-write -c approval_policy="on-request"',
-    edits: '-s workspace-write -c approval_policy="never"',
-    auto: '--approve-for-me',
+  {
+    name: 'codex', display_name: 'OpenAI Codex', modes: ['default', 'plan', 'manual', 'edits', 'auto'],
+    default_mode: 'auto', install_hint: 'npm install -g @openai/codex',
+    mode_flags: {
+      default: [], plan: ['-s', 'read-only'],
+      manual: ['-s', 'workspace-write', '-c', 'approval_policy="on-request"'],
+      edits: ['-s', 'workspace-write', '-c', 'approval_policy="never"'],
+      auto: ['--approve-for-me'],
+    },
+    models: { backend: 'openai', tiers: { cheap: 'gpt-5-mini', standard: 'gpt-5', frontier: null }, known: ['gpt-5-mini', 'gpt-5', 'o3', 'gpt-5-codex'], frontier: { owner: 'director', delegate_model: 'm4' } },
   },
-  opencode: {
-    default: 'build agent, no flag',
-    plan: '--agent plan',
-    auto: '--agent build --auto',
+  {
+    name: 'opencode', display_name: 'OpenCode', modes: ['default', 'plan', 'auto'],
+    default_mode: 'auto', install_hint: 'npm install -g opencode-ai',
+    mode_flags: { default: [], plan: ['--agent', 'plan'], auto: ['--agent', 'build', '--auto'] },
+    models: { backend: 'unknown', configured: true, tiers: { cheap: null, standard: null, frontier: null }, known: [] },
   },
-}
-const UNAVAILABLE = { opencode: ['manual', 'edits'] }
-const DEFAULT_MODE = { claude: 'edits', codex: 'auto', opencode: 'auto', mock: 'default' }
-const PROVIDERS = ['all', 'claude', 'codex', 'opencode', 'mock']
+  {
+    name: 'mock', display_name: 'Mock (tests)', modes: ['default', 'plan', 'manual', 'edits', 'auto'],
+    default_mode: 'default', install_hint: '', mode_flags: { default: [], plan: [], manual: [], edits: [], auto: [] },
+  },
+]
 
 const state = {
   tab: 'active',
   query: '',
   providerFilter: 'all',
+  selectedId: null,
   expanded: new Set(),
   inFlightApprovals: new Map(), // approvalId -> 'approve' | 'deny'
   prompting: null,              // session id whose prompt box is open
   sendingPrompt: false,
   confirmStopAll: false,
+  updating: false,
+  dismissedUpdate: '',
   draft: '',                    // prompt text, kept if send fails
   sessions: [],
   approvals: [],
+  providers: [],
+  version: '',
+  update: null,
   counts: {},
   activeSlots: 0,
   maxConcurrent: 16,
@@ -81,34 +97,117 @@ function button(label, cls, onClick) {
   return b
 }
 
-// --- theme sync ----------------------------------------------------------
+// --- catalog helpers -----------------------------------------------------
 
-function syncTheme() {
-  let theme = null
-  try {
-    const bg = getComputedStyle(document.body).backgroundColor
-    const m = bg && bg.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([\d.]+))?/)
-    if (m && (m[4] === undefined || Number(m[4]) > 0.05)) {
-      const lum = (0.2126 * Number(m[1]) + 0.7152 * Number(m[2]) + 0.0722 * Number(m[3])) / 255
-      theme = lum < 0.5 ? 'dark' : 'light'
-    }
-  } catch {
-    // ignore
-  }
-  if (!theme && window.matchMedia) {
-    theme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
-  }
-  if (theme) document.documentElement.dataset.theme = theme
+function catalog() {
+  return Array.isArray(state.providers) && state.providers.length ? state.providers : FALLBACK_CATALOG
 }
 
-syncTheme()
-window.addEventListener('DOMContentLoaded', syncTheme)
+function specFor(provider) {
+  return catalog().find(p => p.name === provider) || null
+}
+
+// --- theme sync ----------------------------------------------------------
+// Explicit preference (if the user picked one) > system preference. The CSS
+// carries complete light and dark palettes; we never sample host page colors.
+
+const THEME_KEY = 'babysitter-theme'
+
+function readStoredTheme() {
+  try {
+    const val = localStorage.getItem(THEME_KEY)
+    return val === 'light' || val === 'dark' ? val : ''
+  } catch {
+    return ''
+  }
+}
+
+function writeStoredTheme(val) {
+  try {
+    if (val === 'light' || val === 'dark') localStorage.setItem(THEME_KEY, val)
+    else localStorage.removeItem(THEME_KEY)
+  } catch {
+    // storage blocked: theme just won't persist
+  }
+}
+
+function systemTheme() {
+  if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) return 'dark'
+  return 'light'
+}
+
+function applyTheme(pref) {
+  const root = document.documentElement
+  const theme = pref === 'light' || pref === 'dark' ? pref : systemTheme()
+  root.dataset.theme = theme
+  const btn = document.getElementById('btn-theme')
+  if (btn) {
+    const tip = theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'
+    if (btn.title !== tip) btn.title = tip
+  }
+}
+
+function toggleTheme() {
+  const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'
+  writeStoredTheme(next)
+  applyTheme(next)
+}
+
+// --- density preference --------------------------------------------------
+
+const DENSITY_KEY = 'babysitter-density'
+
+function readStoredDensity() {
+  try {
+    return localStorage.getItem(DENSITY_KEY) === 'compact' ? 'compact' : 'comfortable'
+  } catch {
+    return 'comfortable'
+  }
+}
+
+function writeStoredDensity(val) {
+  try {
+    localStorage.setItem(DENSITY_KEY, val === 'compact' ? 'compact' : 'comfortable')
+  } catch {
+    // storage blocked: density just won't persist
+  }
+}
+
+function applyDensity(val) {
+  const mode = val === 'compact' ? 'compact' : 'comfortable'
+  document.documentElement.dataset.density = mode
+  const btn = document.getElementById('btn-density')
+  if (btn) {
+    const tip = mode === 'compact' ? 'Switch to comfortable density' : 'Switch to compact density'
+    if (btn.title !== tip) btn.title = tip
+  }
+}
+
+function toggleDensity() {
+  const next = document.documentElement.dataset.density === 'compact' ? 'comfortable' : 'compact'
+  writeStoredDensity(next)
+  applyDensity(next)
+}
+
+applyTheme(readStoredTheme())
+applyDensity(readStoredDensity())
+window.addEventListener('DOMContentLoaded', () => {
+  applyTheme(readStoredTheme())
+  applyDensity(readStoredDensity())
+})
 window.addEventListener('message', ev => {
-  if (ev.data && ev.data.type === 'theme-change') setTimeout(syncTheme, 0)
+  if (ev.data && ev.data.type === 'theme-change') {
+    if (ev.data.theme === 'light' || ev.data.theme === 'dark') writeStoredTheme(ev.data.theme)
+    applyTheme(readStoredTheme())
+  }
 })
 if (window.matchMedia) {
   const mq = window.matchMedia('(prefers-color-scheme: dark)')
-  if (mq.addEventListener) mq.addEventListener('change', syncTheme)
+  if (mq.addEventListener) {
+    mq.addEventListener('change', () => {
+      if (!readStoredTheme()) applyTheme('')
+    })
+  }
 }
 
 // --- network -------------------------------------------------------------
@@ -147,20 +246,31 @@ function label(s) {
 }
 
 function modeOf(s) {
-  return s.mode || DEFAULT_MODE[s.provider] || null
+  const spec = specFor(s.provider)
+  return s.mode || (spec && spec.default_mode) || null
 }
 
 function modesFor(s) {
-  if (!FLAGS[s.provider]) return null
-  const off = UNAVAILABLE[s.provider] || []
-  return MODES.filter(mode => !off.includes(mode))
+  const spec = specFor(s.provider)
+  if (!spec) return null
+  const supported = Array.isArray(spec.modes) ? spec.modes : []
+  const ordered = MODES.filter(mode => supported.includes(mode))
+  for (const mode of supported) {
+    if (!ordered.includes(mode)) ordered.push(mode)
+  }
+  return ordered
 }
 
 function flagFor(s) {
-  const flags = FLAGS[s.provider]
+  const spec = specFor(s.provider)
+  if (!spec) return s.provider + ' sessions ignore modes'
   const mode = modeOf(s)
-  if (!flags || !mode || !flags[mode]) return s.provider + ' sessions ignore modes'
-  return s.provider + ' ' + flags[mode]
+  const flags = (spec.mode_flags || {})[mode]
+  if (!mode || flags === undefined) {
+    return s.provider + " has no '" + (mode || 'default') + "' mode"
+  }
+  if (!flags || flags.length === 0) return s.provider + ' default (no flags)'
+  return s.provider + ' ' + flags.join(' ')
 }
 
 function ageText(iso) {
@@ -214,7 +324,7 @@ function inTab(s) {
 function matches(s) {
   if (state.providerFilter !== 'all' && s.provider !== state.providerFilter) return false
   if (!state.query) return true
-  const hay = [s.name, s.id, s.provider, s.model, s.status, s.lastMessage, s.error]
+  const hay = [s.name, s.id, s.provider, s.director, s.model, s.backend, s.tier, s.status, s.lastMessage, s.error]
     .filter(Boolean)
     .join(' ')
     .toLowerCase()
@@ -355,6 +465,20 @@ async function setMode(s, mode) {
   }
   const data = await act({ action: 'set_mode', session_id: s.id, mode }, label(s) + ' → ' + mode)
   if (data) await refresh()
+}
+
+async function installUpdate() {
+  if (state.updating) return
+  state.updating = true
+  render()
+  const channel = (state.update && state.update.channel) || 'stable'
+  const data = await act({ action: 'update_apply', channel }, 'Update installed')
+  state.updating = false
+  if (data) {
+    toast(data.summary || 'Update installed — daemon restarting', 'good')
+    state.update = null
+  }
+  render()
 }
 
 // --- rendering -----------------------------------------------------------
@@ -696,10 +820,11 @@ function createRow(s) {
   const glyph = el('span', 'glyph')
   const name = el('span', 'name')
   const chip = el('span', 'chip')
+  const dir = el('span', 'director-badge hidden')
   const prov = el('span', 'provider-badge')
   const meta = el('span', 'row-meta')
   const caret = el('span', 'caret')
-  top.append(glyph, name, chip, prov, meta, caret)
+  top.append(glyph, name, chip, dir, prov, meta, caret)
   toggle.append(top)
 
   const preview = el('div', 'row-preview hidden')
@@ -712,7 +837,7 @@ function createRow(s) {
   row.append(head)
 
   row._refs = {
-    head, toggle, glyph, name, chip, prov, meta, caret, preview, modeSelect,
+    head, toggle, glyph, name, chip, dir, prov, meta, caret, preview, modeSelect,
     approvalBox: null, approvalSig: '', drawer: null,
   }
   patchRow(row, s)
@@ -725,6 +850,7 @@ function patchRow(row, s) {
   const expanded = state.expanded.has(s.id)
 
   if (row.dataset.status !== s.status) row.dataset.status = s.status
+  row.classList.toggle('selected', state.selectedId === s.id)
   if (r.toggle.getAttribute('aria-expanded') !== String(expanded)) {
     r.toggle.setAttribute('aria-expanded', String(expanded))
   }
@@ -732,8 +858,18 @@ function patchRow(row, s) {
   setText(r.glyph, GLYPH[s.status] || '·')
   setText(r.name, label(s))
   setText(r.chip, CHIP[s.status] || s.status)
+  if (s.director) {
+    r.dir.classList.remove('hidden')
+    setText(r.dir, 'by ' + s.director)
+  } else {
+    r.dir.classList.add('hidden')
+    setText(r.dir, '')
+  }
   setText(r.prov, s.provider + (s.model ? '/' + s.model : ''))
   if (r.prov.dataset.provider !== s.provider) r.prov.dataset.provider = s.provider
+  const provTitle = [s.provider, s.model ? 'model=' + s.model : '', s.backend ? 'backend=' + s.backend : '',
+    s.tier ? 'tier=' + s.tier : ''].filter(Boolean).join(' · ')
+  if (r.prov.title !== provTitle) r.prov.title = provTitle
   setText(r.meta, ageText(s.updatedAt))
   setText(r.caret, expanded ? '▾' : '▸')
 
@@ -837,7 +973,8 @@ function renderTelemetry(c, pending) {
 function renderProviderFilters() {
   const container = $('#provider-filters')
   const present = new Set(state.sessions.map(s => s.provider).filter(Boolean))
-  const list = PROVIDERS.filter(p => p === 'all' || present.has(p) || state.providerFilter === p)
+  const list = ['all', ...[...present].sort()]
+  if (state.providerFilter !== 'all' && !list.includes(state.providerFilter)) list.push(state.providerFilter)
   const key = list.join(',')
 
   if (container._providerKey !== key) {
@@ -919,6 +1056,77 @@ function renderDecisionsHistory() {
   wrap.replaceChildren(details)
 }
 
+function renderLegend() {
+  const container = $('#legend-body')
+  if (!container) return
+  const cat = catalog()
+  const key = cat.map(p => `${p.name}:${(p.modes || []).join(',')}:${JSON.stringify(p.mode_flags || {})}:${JSON.stringify((p.models || {}).tiers || {})}:${((p.models || {}).known || []).join(',')}`).join('|')
+  if (container._key === key) return
+  container._key = key
+  const nodes = cat.filter(p => p.name !== 'mock').map(spec => {
+    const details = el('details', 'legend-provider')
+    details.append(el('summary', '', (spec.display_name || spec.name) + ' (' + spec.name + ')' +
+      (spec.experimental ? ' · experimental flags' : '')))
+    const table = el('table')
+    const thead = document.createElement('thead')
+    const headRow = document.createElement('tr')
+    headRow.append(el('th', '', 'Mode'), el('th', '', 'Flags'))
+    thead.append(headRow)
+    table.append(thead)
+    const tbody = document.createElement('tbody')
+    const flagsFor = spec.mode_flags || {}
+    for (const mode of MODES) {
+      if (flagsFor[mode] === undefined) continue
+      const tr = document.createElement('tr')
+      tr.append(el('td', '', mode))
+      const td = document.createElement('td')
+      const flags = flagsFor[mode]
+      if (!flags || flags.length === 0) td.append(el('code', 'dim', 'no flag'))
+      else td.append(el('code', '', flags.join(' ')))
+      tr.append(td)
+      tbody.append(tr)
+    }
+    table.append(tbody)
+    details.append(table)
+    if (spec.models) {
+      const models = spec.models
+      const tiers = models.tiers || {}
+      const parts = []
+      for (const tier of ['cheap', 'standard', 'frontier']) {
+        let value = tiers[tier]
+        if (tier === 'frontier' && !value) {
+          const f = models.frontier || {}
+          value = 'director' + (f.delegate_model ? ' (' + f.delegate_model + ' if delegated)' : '')
+        }
+        parts.push(tier + ': ' + (value || '—'))
+      }
+      const modelsText = 'Models [' + (models.backend || 'auto') + '] — ' + parts.join(' · ') +
+        ((models.detected_model) ? ' · detected: ' + models.detected_model : '') +
+        ((models.known && models.known.length) ? ' · known: ' + models.known.join(', ') : '')
+      details.append(el('p', 'legend-models', modelsText))
+    }
+    if (spec.install_hint) {
+      const p = el('p', 'legend-install', 'Install: ' + spec.install_hint)
+      details.append(p)
+    }
+    return details
+  })
+  container.replaceChildren(...nodes)
+}
+
+function invalidatePaint() {
+  // Some WebViews hold a stale paint after in-place DOM patches until a hover
+  // event forces a redraw. Toggling a root custom property across frames
+  // invalidates style/paint without touching layout or visible styles.
+  const root = document.documentElement
+  const tick = String((Number(root.dataset.paintTick) || 0) + 1)
+  root.dataset.paintTick = tick
+  root.style.setProperty('--ab-paint-tick', tick)
+  requestAnimationFrame(() => {
+    if (root.style.getPropertyValue('--ab-paint-tick')) root.style.removeProperty('--ab-paint-tick')
+  })
+}
+
 function render() {
   const c = { running: 0, queued: 0, waiting_approval: 0, completed: 0, failed: 0, stopped: 0 }
   for (const s of state.sessions) c[s.status] = (c[s.status] || 0) + 1
@@ -931,6 +1139,33 @@ function render() {
   const stopAllBtn = $('#btn-stop-all')
   stopAllBtn.classList.toggle('hidden', active === 0)
   setText(stopAllBtn, state.confirmStopAll ? 'Confirm stop all?' : 'Stop all')
+
+  renderLegend()
+
+  const upd = state.update
+  const updVersion = upd && (upd.latest_version || (upd.release && upd.release.version))
+  const showUpdate = Boolean(upd && upd.available && updVersion && updVersion !== state.dismissedUpdate)
+  const updateBanner = $('#update-banner')
+  if (updateBanner) {
+    updateBanner.classList.toggle('hidden', !showUpdate)
+    if (showUpdate) {
+      setText(
+        $('#update-banner-msg'),
+        'Update ' + updVersion + ' available — current ' + (upd.current_version || '?'),
+      )
+      const btn = $('#btn-install-update')
+      if (btn) {
+        btn.disabled = Boolean(state.updating)
+        setText(btn, state.updating ? 'Installing…' : 'Install update')
+      }
+    }
+  }
+  const versionTag = $('#version-tag')
+  if (versionTag) {
+    const ver = state.version || (upd && upd.current_version) || ''
+    setText(versionTag, ver ? 'v' + ver : '')
+    versionTag.classList.toggle('hidden', !ver)
+  }
 
   const banner = $('#approval-banner')
   const showBanner = pending > 0 && state.tab !== 'approvals'
@@ -984,6 +1219,10 @@ function render() {
       : msg,
   )
   empty.classList.toggle('hidden', rows.length > 0)
+  if (state.selectedId && !rows.some(s => s.id === state.selectedId)) {
+    state.selectedId = null
+  }
+  invalidatePaint()
 }
 
 // --- data ----------------------------------------------------------------
@@ -1010,6 +1249,9 @@ async function pollOnce() {
     state.counts = data.counts || {}
     state.activeSlots = data.activeSlots ?? 0
     state.maxConcurrent = data.maxConcurrent ?? 16
+    state.providers = Array.isArray(data.providers) ? data.providers : state.providers
+    state.update = data.update || null
+    state.version = data.version || state.version
     state.connected = true
     state.error = null
   } catch (err) {
@@ -1041,19 +1283,46 @@ function schedulePoll() {
 
 // --- wiring --------------------------------------------------------------
 
-for (const mode of MODES) {
-  const tr = document.createElement('tr')
-  tr.append(el('td', '', mode))
-  for (const provider of ['claude', 'codex', 'opencode']) {
-    const td = document.createElement('td')
-    if ((UNAVAILABLE[provider] || []).includes(mode)) {
-      td.append(el('code', 'dim', 'not available'))
-    } else {
-      td.append(el('code', '', FLAGS[provider][mode]))
-    }
-    tr.append(td)
+function visibleRows() {
+  return state.sessions.filter(s => inTab(s) && matches(s))
+}
+
+function moveSelection(delta) {
+  const rows = visibleRows()
+  if (rows.length === 0) return
+  const idx = rows.findIndex(s => s.id === state.selectedId)
+  let next = idx === -1 ? (delta > 0 ? 0 : rows.length - 1) : idx + delta
+  next = Math.max(0, Math.min(rows.length - 1, next))
+  state.selectedId = rows[next].id
+  render()
+  const node = document.querySelector('.row[data-id="' + state.selectedId + '"]')
+  if (node && node.scrollIntoView) node.scrollIntoView({ block: 'nearest' })
+}
+
+function approvalForSelection() {
+  const rows = visibleRows()
+  const selected = rows.find(s => s.id === state.selectedId)
+  if (selected) {
+    const apr = approvalFor(selected)
+    if (apr) return { session: selected, approval: apr }
   }
-  $('#legend-body').append(tr)
+  for (const s of rows) {
+    const apr = approvalFor(s)
+    if (apr) return { session: s, approval: apr }
+  }
+  const pending = state.approvals.find(a => a.status === 'pending')
+  if (pending) {
+    const session = state.sessions.find(s => s.id === pending.sessionId) || { id: pending.sessionId, provider: pending.provider }
+    return { session, approval: pending }
+  }
+  return null
+}
+
+async function refreshNow() {
+  const btn = $('#btn-refresh')
+  if (btn) btn.classList.add('spinning')
+  await pollOnce()
+  setTimeout(() => { if (btn) btn.classList.remove('spinning') }, 300)
 }
 
 for (const tab of document.querySelectorAll('.tab')) {
@@ -1075,10 +1344,20 @@ $('#btn-refresh').onclick = async ev => {
     window.location.reload()
     return
   }
-  const btn = $('#btn-refresh')
-  btn.classList.add('spinning')
-  await pollOnce()
-  setTimeout(() => btn.classList.remove('spinning'), 300)
+  await refreshNow()
+}
+const themeBtn = $('#btn-theme')
+if (themeBtn) themeBtn.onclick = toggleTheme
+const densityBtn = $('#btn-density')
+if (densityBtn) densityBtn.onclick = toggleDensity
+const installBtn = $('#btn-install-update')
+if (installBtn) installBtn.onclick = installUpdate
+const dismissBtn = $('#btn-dismiss-update')
+if (dismissBtn) {
+  dismissBtn.onclick = () => {
+    state.dismissedUpdate = (state.update && (state.update.latest_version || (state.update.release && state.update.release.version))) || ''
+    render()
+  }
 }
 
 window.addEventListener('keydown', ev => {
@@ -1087,12 +1366,23 @@ window.addEventListener('keydown', ev => {
   if (ev.key === 'Escape') {
     if (state.prompting) { state.prompting = null; state.draft = ''; render(); return }
     if (state.query) { state.query = ''; $('#search').value = ''; render(); return }
+    if (state.selectedId) { state.selectedId = null; render(); return }
   }
   if (typing || ev.ctrlKey || ev.metaKey || ev.altKey) return
   if (ev.key === '/') { ev.preventDefault(); $('#search').focus() }
   else if (ev.key === '1') { state.tab = 'active'; render() }
   else if (ev.key === '2') { state.tab = 'approvals'; render() }
   else if (ev.key === '3') { state.tab = 'recent'; render() }
+  else if (ev.key === 'j' || ev.key === 'ArrowDown') { ev.preventDefault(); moveSelection(1) }
+  else if (ev.key === 'k' || ev.key === 'ArrowUp') { ev.preventDefault(); moveSelection(-1) }
+  else if (ev.key === 'r') { ev.preventDefault(); refreshNow() }
+  else if (ev.key === 'a' || ev.key === 'd') {
+    const target = approvalForSelection()
+    if (target) {
+      ev.preventDefault()
+      decide(target.session, target.approval, ev.key === 'a' ? 'approve' : 'deny')
+    }
+  }
 })
 
 pollOnce().then(schedulePoll)

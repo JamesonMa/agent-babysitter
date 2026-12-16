@@ -3,9 +3,15 @@ export type PanelSession = {
   name: string
   provider: string
   status: string
+  mode: string | null
   model: string | null
+  tier?: string | null
+  backend?: string | null
+  director?: string | null
   cwd: string
   updated_at: string
+  finished_at?: string | null
+  acknowledged?: boolean
   turns: number
   exit_code: number | null
   last_message: string

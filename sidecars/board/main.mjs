@@ -15,7 +15,7 @@ const STATE_DIR = process.env.BABYSITTER_STATE_DIR || join(pluginRoot, 'state')
 const SERVER_DIR = process.env.BABYSITTER_SERVER_DIR || join(pluginRoot, 'server')
 const PYTHON = process.env.BABYSITTER_PYTHON || (process.platform === 'win32' ? 'python' : 'python3')
 
-const ACTIONS = new Set(['stop', 'send', 'set_mode', 'decide'])
+const ACTIONS = new Set(['stop', 'send', 'set_mode', 'decide', 'update_apply', 'update_check'])
 
 const NO_STORE = { 'Cache-Control': 'no-store' }
 
@@ -59,6 +59,15 @@ app.api('/api/action', async data => {
     return { ok: false, error: `unknown action: ${action || '(none)'}` }
   }
   try {
+    if (action === 'update_apply' || action === 'update_check') {
+      const sub = action === 'update_apply' ? 'apply' : 'check'
+      return await performAction(
+        STATE_DIR,
+        'update',
+        { ...args, action: sub },
+        { serverDir: SERVER_DIR, python: PYTHON, timeoutMs: 120000 },
+      )
+    }
     return await performAction(STATE_DIR, action, args, { serverDir: SERVER_DIR, python: PYTHON })
   } catch (err) {
     return { ok: false, error: err.message }

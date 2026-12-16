@@ -5,12 +5,15 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import threading
 import time
+import urllib.request
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import models
 import policy
 import providers
 
@@ -46,6 +49,11 @@ def _compact_session(session: dict[str, Any]) -> dict[str, Any]:
         "updated_at": session.get("updated_at"),
         "turns": session.get("turns"),
         "exit_code": session.get("exit_code"),
+        "tier": session.get("tier"),
+        "backend": session.get("backend"),
+        "director": session.get("director"),
+        "acknowledged": bool(session.get("acknowledged", True)),
+        "finished_at": session.get("finished_at"),
         "pending_approval_id": session.get("pending_approval_id"),
         "last_message": (session.get("last_message") or "")[:200],
         "error": (session.get("error") or "")[:300] or None,
@@ -63,6 +71,7 @@ def _compact_approval(approval: dict[str, Any]) -> dict[str, Any]:
         "reason": approval.get("reason"),
         "summary": approval.get("summary"),
         "provider": payload.get("provider"),
+        "director": payload.get("director"),
         "cwd": payload.get("cwd"),
         "prompt": str(payload.get("prompt", ""))[:400],
         "created_at": approval.get("created_at"),
@@ -115,6 +124,9 @@ class SessionManager:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.logs_dir.mkdir(parents=True, exist_ok=True)
 
+        self.providers_file = self.state_dir / "providers.json"
+        self.update_status_file = self.state_dir / "update_status.json"
+
         self.config: dict[str, Any] = self._load_json(
             self.config_file,
             default={
@@ -122,11 +134,24 @@ class SessionManager:
                 "permission_mode": "acceptEdits",
                 "default_models": {},
                 "default_modes": {},
-                "default_modes": {},
                 "extra_allow_patterns": [],
                 "extra_deny_patterns": [],
+                "model_policy": {},
+                "notify_webhook_url": "",
+                "custom_providers": [],
             },
         )
+        self.config.setdefault("model_policy", {})
+        self.config.setdefault("notify_webhook_url", "")
+        self.config.setdefault("custom_providers", [])
+        self.config.setdefault("update_repo", "")
+        self.config.setdefault("update_channel", "stable")
+        self.config.setdefault("update_auto_check", True)
+        self.config.setdefault("update_check_interval", 86400)
+        self.config.setdefault("max_turns", 0)
+        self.config.setdefault("director_defaults", {})
+        self._load_custom_providers()
+        self._write_provider_catalog()
         self.sessions: dict[str, dict[str, Any]] = self._load_json(self.sessions_file, default={})
         self.approvals: dict[str, dict[str, Any]] = self._load_json(self.approvals_file, default={})
 
@@ -143,8 +168,37 @@ class SessionManager:
 
         self._slot_cond = asyncio.Condition()
         self._active_slots = 0
+        self._active_by_director: dict[str, int] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._procs: dict[str, asyncio.subprocess.Process] = {}
+
+    def _load_custom_providers(self) -> None:
+        """Register user-defined provider adapters from config."""
+        providers.clear_custom_providers()
+        entries = self.config.get("custom_providers") or []
+        if not isinstance(entries, list):
+            return
+        for entry in entries:
+            try:
+                providers.register_custom_provider(entry)
+            except ValueError:
+                continue
+
+    def _write_provider_catalog(self) -> None:
+        """Write provider capability metadata for the sidecar board."""
+        try:
+            self._atomic_write_json(
+                self.providers_file,
+                {"providers": providers.provider_catalog(), "updated_at": _utc_now()},
+            )
+        except OSError:
+            pass
+
+    def _write_update_status(self, status: dict[str, Any]) -> None:
+        try:
+            self._atomic_write_json(self.update_status_file, status)
+        except OSError:
+            pass
 
     def _load_json(self, path: Path, default: Any) -> Any:
         if not path.is_file():
@@ -209,28 +263,185 @@ class SessionManager:
         self._save_approvals()
         return approval
 
-    async def spawn(self, tasks: list[dict[str, Any]]) -> dict[str, Any]:
-        """Spawn one or many headless agent sessions."""
-        created: list[dict[str, Any]] = []
-        for idx, spec in enumerate(tasks):
-            provider = str(spec.get("provider", "claude")).strip().lower()
-            if provider not in providers.SUPPORTED_PROVIDERS:
+    def _resolve_model_for(
+        self,
+        provider: str,
+        explicit_model: str | None = None,
+        tier: str | None = None,
+    ) -> dict[str, Any]:
+        """Pick the concrete model for a worker, enforcing the cost rules."""
+        if tier is not None and tier not in models.TIERS:
+            raise ValueError(f"tier must be one of {', '.join(models.TIERS)}.")
+        if provider == "mock":
+            return {
+                "provider": provider,
+                "backend": "mock",
+                "detected_model": None,
+                "source": "mock",
+                "tier": tier or "cheap",
+                "model": explicit_model,
+                "owner": "worker",
+                "rule": "mock",
+                "reason": "Mock provider; no routing rules applied.",
+            }
+        policy = models.merged_policy(self.config.get("model_policy"))
+        default_tier = str(policy.get("default_tier") or "cheap")
+        chosen_tier = tier or default_tier
+        if explicit_model:
+            decision = models.resolve_model(
+                provider, tier=chosen_tier, explicit_model=explicit_model, policy=policy
+            )
+        elif tier is not None or policy.get("auto_route", True):
+            decision = models.resolve_model(provider, tier=chosen_tier, policy=policy)
+            if decision["owner"] == "director":
                 raise ValueError(
-                    f"Task {idx}: unsupported provider '{provider}'. "
-                    f"Expected one of {providers.SUPPORTED_PROVIDERS}."
+                    f"Task is frontier tier for provider '{provider}': {decision['reason']} "
+                    "Pass an explicit model (for example 'm4') or set "
+                    "model_policy.frontier_delegate=true to delegate on M4."
+                )
+        else:
+            backend = models.detect_for_provider(provider)["backend"]
+            decision = {
+                "provider": provider,
+                "backend": backend,
+                "detected_model": None,
+                "source": "default",
+                "tier": chosen_tier,
+                "model": None,
+                "owner": "worker",
+                "rule": "auto_route_disabled",
+                "reason": "Auto-routing disabled; using the CLI's default model.",
+            }
+        return decision
+
+    def _notify_completion(self, session: dict[str, Any]) -> None:
+        """Best-effort webhook push when a session reaches a terminal state."""
+        url = str(self.config.get("notify_webhook_url") or "").strip()
+        if not url:
+            return
+        payload = {
+            "event": "session_finished" if session.get("status") != "waiting_approval" else "approval_required",
+            "id": session.get("id"),
+            "name": session.get("name"),
+            "provider": session.get("provider"),
+            "model": session.get("model"),
+            "backend": session.get("backend"),
+            "status": session.get("status"),
+            "exit_code": session.get("exit_code"),
+            "turns": session.get("turns"),
+            "cwd": session.get("cwd"),
+            "last_message": (session.get("last_message") or "")[:500],
+            "error": session.get("error"),
+            "updated_at": session.get("updated_at"),
+            "finished_at": session.get("finished_at"),
+        }
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+        def _post() -> None:
+            try:
+                req = urllib.request.Request(
+                    url,
+                    data=data,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    resp.read(1)
+            except Exception:
+                pass
+
+        threading.Thread(target=_post, name="babysitter-notify", daemon=True).start()
+
+    @staticmethod
+    def _norm_director(director: str | None) -> str | None:
+        value = str(director or "").strip().lower()
+        return value or None
+
+    @staticmethod
+    def _scope_all(scope: str | None) -> bool:
+        return str(scope or "").strip().lower() in ("all", "*")
+
+    @staticmethod
+    def _session_director(session: dict[str, Any]) -> str | None:
+        value = str(session.get("director") or "").strip().lower()
+        return value or None
+
+    def _director_defaults(self, director: str | None) -> dict[str, Any]:
+        norm = self._norm_director(director)
+        if not norm:
+            return {}
+        table = self.config.get("director_defaults") or {}
+        if not isinstance(table, dict):
+            return {}
+        entry = table.get(norm)
+        return entry if isinstance(entry, dict) else {}
+
+    def _can_access(
+        self,
+        session: dict[str, Any],
+        director: str | None,
+        scope: str | None = None,
+    ) -> bool:
+        """A director sees its own sessions (and legacy unowned ones) by default."""
+        norm = self._norm_director(director)
+        if not norm or self._scope_all(scope):
+            return True
+        owner = self._session_director(session)
+        return owner is None or owner == norm
+
+    def _require_access(
+        self,
+        session: dict[str, Any],
+        session_id: str,
+        director: str | None,
+        scope: str | None = None,
+    ) -> None:
+        if not self._can_access(session, director, scope):
+            raise KeyError(f"Unknown session_id: {session_id}")
+
+    async def spawn(
+        self,
+        tasks: list[dict[str, Any]],
+        director: str | None = None,
+    ) -> dict[str, Any]:
+        """Spawn one or many headless agent sessions (returns immediately)."""
+        created: list[dict[str, Any]] = []
+        owner_director = self._norm_director(director)
+        d_defaults = self._director_defaults(owner_director)
+        for idx, spec in enumerate(tasks):
+            raw_provider = str(spec.get("provider", "claude")).strip().lower()
+            provider = providers.normalize_provider(raw_provider)
+            if not providers.is_supported(provider):
+                raise ValueError(
+                    f"Task {idx}: unsupported provider '{raw_provider}'. "
+                    f"Expected one of {providers.list_provider_names()}."
                 )
             prompt = str(spec.get("prompt", "")).strip()
             if not prompt:
                 raise ValueError(f"Task {idx}: 'prompt' is required.")
 
-            cwd = str(spec.get("cwd") or os.getcwd())
-            model = spec.get("model") or self.config.get("default_models", {}).get(provider)
+            cwd = str(
+                spec.get("cwd")
+                or d_defaults.get("cwd")
+                or d_defaults.get("default_cwd")
+                or os.getcwd()
+            )
             effort = spec.get("effort")
             name = spec.get("name") or f"{provider}-{uuid.uuid4().hex[:6]}"
             external_session_id = spec.get("external_session_id")
-            mode = str(spec.get("mode") or self._default_mode(provider))
+            mode = str(
+                spec.get("mode")
+                or d_defaults.get("default_mode")
+                or self._default_mode(provider)
+            )
             # Refuse a mode this provider cannot express before anything starts.
             providers.mode_flags(provider, mode)
+            tier = spec.get("tier") or d_defaults.get("tier") or d_defaults.get("default_tier")
+            explicit_model = spec.get("model") or self.config.get("default_models", {}).get(provider)
+            decision = self._resolve_model_for(
+                provider, explicit_model=explicit_model, tier=str(tier) if tier else None
+            )
+            model = decision.get("model")
             session_id = f"ses_{uuid.uuid4().hex[:10]}"
             now = _utc_now()
 
@@ -241,11 +452,17 @@ class SessionManager:
                 "cwd": cwd,
                 "mode": mode,
                 "model": model,
+                "tier": decision.get("tier"),
+                "backend": decision.get("backend"),
+                "director": owner_director,
+                "routing_rule": decision.get("rule"),
                 "effort": effort,
                 "external_session_id": external_session_id,
                 "status": "queued",
                 "created_at": now,
                 "updated_at": now,
+                "finished_at": None,
+                "acknowledged": True,
                 "last_message": "",
                 "exit_code": None,
                 "error": None,
@@ -253,16 +470,32 @@ class SessionManager:
                 "turns": 0,
             }
             self.sessions[session_id] = session
-            self._append_log(session_id, {"kind": "prompt", "text": prompt, "model": model})
+            self._append_log(
+                session_id,
+                {
+                    "kind": "prompt",
+                    "text": prompt,
+                    "model": model,
+                    "tier": decision.get("tier"),
+                    "backend": decision.get("backend"),
+                    "director": owner_director,
+                    "rule": decision.get("rule"),
+                    "routing": (
+                        f"{decision.get('rule')}: backend={decision.get('backend')} "
+                        f"tier={decision.get('tier')} -> {model or 'provider default'}"
+                    ),
+                },
+            )
 
-            decision = self._evaluate_prompt(prompt, cwd)
-            if decision.action == "pause":
+            decision_policy = self._evaluate_prompt(prompt, cwd)
+            if decision_policy.action == "pause":
                 approval = self._create_approval(
                     session_id=session_id,
                     action_type="spawn_prompt",
-                    reason=decision.reason,
+                    reason=decision_policy.reason,
                     payload={
                         "provider": provider,
+                        "director": owner_director,
                         "cwd": cwd,
                         "prompt": prompt,
                         "model": model,
@@ -271,18 +504,21 @@ class SessionManager:
                 )
                 session["status"] = "waiting_approval"
                 session["pending_approval_id"] = approval["approval_id"]
-                session["error"] = decision.reason
+                session["error"] = decision_policy.reason
+                session["acknowledged"] = False
+                session["finished_at"] = now
                 self._append_log(
                     session_id,
                     {
                         "kind": "approval_paused",
                         "approval_id": approval["approval_id"],
-                        "reason": decision.reason,
-                        "rule": decision.matched_rule,
+                        "reason": decision_policy.reason,
+                        "rule": decision_policy.matched_rule,
                     },
                 )
+                self._notify_completion(session)
             else:
-                self._schedule_turn(session_id, prompt)
+                self._schedule_turn(session_id, prompt, save=False)
 
             created.append(dict(session))
 
@@ -295,8 +531,10 @@ class SessionManager:
                 f" (first: {paused[0].get('pending_approval_id')})"
             )
         summary += f" | {_counts_line(self._status_counts(), self._active_slots, int(self.config.get('max_concurrent', 16)))}"
+        summary += ". Non-blocking: return control now; check babysitter_inbox later instead of waiting."
         return {
             "spawned": len(created),
+            "non_blocking": True,
             "summary": summary,
             "sessions": [_compact_session(s) for s in created],
         }
@@ -306,37 +544,69 @@ class SessionManager:
         configured = (self.config.get("default_modes") or {}).get(provider)
         if configured:
             return str(configured)
-        return providers.DEFAULT_MODE.get(provider, "default")
+        return providers.default_mode(provider)
 
-    def _schedule_turn(self, session_id: str, prompt: str) -> None:
+    def _schedule_turn(self, session_id: str, prompt: str, save: bool = True) -> None:
         session = self.sessions[session_id]
         session["status"] = "queued"
         session["error"] = None
         session["pending_approval_id"] = None
+        session["acknowledged"] = True
         session["updated_at"] = _utc_now()
-        self._save_sessions()
+        if save:
+            self._save_sessions()
 
         task = asyncio.create_task(self._run_turn_with_pool(session_id, prompt))
         self._tasks[session_id] = task
 
-    async def _acquire_slot(self) -> None:
+    def _director_slot_limit(self, director: str | None) -> int | None:
+        entry = self._director_defaults(director)
+        val = entry.get("max_concurrent")
+        if val is None:
+            return None
+        try:
+            limit = int(val)
+        except (TypeError, ValueError):
+            return None
+        return limit if limit > 0 else None
+
+    async def _acquire_slot(self, director: str | None = None) -> None:
+        norm = self._norm_director(director)
+        limit = self._director_slot_limit(norm)
         async with self._slot_cond:
-            while self._active_slots >= int(self.config.get("max_concurrent", 16)):
+            while (
+                self._active_slots >= int(self.config.get("max_concurrent", 16))
+                or (
+                    norm is not None
+                    and limit is not None
+                    and self._active_by_director.get(norm, 0) >= limit
+                )
+            ):
                 await self._slot_cond.wait()
             self._active_slots += 1
+            if norm is not None:
+                self._active_by_director[norm] = self._active_by_director.get(norm, 0) + 1
 
-    async def _release_slot(self) -> None:
+    async def _release_slot(self, director: str | None = None) -> None:
+        norm = self._norm_director(director)
         async with self._slot_cond:
             self._active_slots = max(0, self._active_slots - 1)
+            if norm is not None:
+                left = max(0, self._active_by_director.get(norm, 0) - 1)
+                if left:
+                    self._active_by_director[norm] = left
+                else:
+                    self._active_by_director.pop(norm, None)
             self._slot_cond.notify_all()
 
     async def _run_turn_with_pool(self, session_id: str, prompt: str) -> None:
+        director = self._session_director(self.sessions.get(session_id, {}))
         try:
-            await self._acquire_slot()
+            await self._acquire_slot(director)
             try:
                 await self._execute_turn(session_id, prompt)
             finally:
-                await self._release_slot()
+                await self._release_slot(director)
         except asyncio.CancelledError:
             session = self.sessions.get(session_id)
             if session and session.get("status") in ("queued", "running"):
@@ -359,8 +629,15 @@ class SessionManager:
             session["status"] = "failed"
             session["error"] = f"Working directory does not exist: {cwd}"
             session["updated_at"] = _utc_now()
+            session["finished_at"] = session["updated_at"]
+            session["acknowledged"] = False
             self._append_log(session_id, {"kind": "error", "text": session["error"]})
             self._save_sessions()
+            self._notify_completion(session)
+            return
+
+        if session.get("provider") == "mock":
+            await self._execute_mock_turn(session_id, prompt)
             return
 
         try:
@@ -435,17 +712,66 @@ class SessionManager:
             elif rc == 0:
                 session["status"] = "completed"
                 session["error"] = None
+                session["finished_at"] = session["updated_at"]
+                session["acknowledged"] = False
+                self._notify_completion(session)
             else:
                 session["status"] = "failed"
                 tail_err = "\n".join(stderr_chunks[-5:]) if stderr_chunks else f"Process exited with code {rc}."
                 session["error"] = tail_err[:1000]
+                session["finished_at"] = session["updated_at"]
+                session["acknowledged"] = False
+                self._notify_completion(session)
         except Exception as exc:
             session["status"] = "failed"
             session["error"] = str(exc)
             session["updated_at"] = _utc_now()
+            session["finished_at"] = session["updated_at"]
+            session["acknowledged"] = False
             self._append_log(session_id, {"kind": "error", "text": str(exc)})
+            self._notify_completion(session)
         finally:
             self._procs.pop(session_id, None)
+            self._save_sessions()
+
+    async def _execute_mock_turn(self, session_id: str, prompt: str) -> None:
+        """In-process mock turn: deterministic, fast, and cross-platform."""
+        session = self.sessions[session_id]
+        try:
+            await asyncio.sleep(0.05)
+            sid = session.get("external_session_id") or f"mock-{session_id}"
+            session["external_session_id"] = sid
+            model = session.get("model")
+            session["updated_at"] = _utc_now()
+            self._append_log(
+                session_id,
+                {"kind": "system", "text": "", "session_id": sid, "model": model},
+            )
+            text = f"mock[{model or 'default'}]: {prompt}"
+            session["last_message"] = text[:1000]
+            session["updated_at"] = _utc_now()
+            self._append_log(
+                session_id,
+                {"kind": "assistant", "text": text, "session_id": sid},
+            )
+            session["exit_code"] = 0
+            session["status"] = "completed"
+            session["error"] = None
+            session["finished_at"] = _utc_now()
+            session["updated_at"] = session["finished_at"]
+            session["acknowledged"] = False
+            self._notify_completion(session)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            session["status"] = "failed"
+            session["error"] = str(exc)
+            session["updated_at"] = _utc_now()
+            session["finished_at"] = session["updated_at"]
+            session["acknowledged"] = False
+            self._append_log(session_id, {"kind": "error", "text": str(exc)})
+            self._notify_completion(session)
+        finally:
             self._save_sessions()
 
     async def send(
@@ -459,6 +785,9 @@ class SessionManager:
         effort: str | None = None,
         mode: str | None = None,
         trusted: bool = False,
+        tier: str | None = None,
+        director: str | None = None,
+        scope: str | None = None,
     ) -> dict[str, Any]:
         """Send a follow-up prompt/answer to a managed or external session.
 
@@ -473,6 +802,8 @@ class SessionManager:
             if session_id not in self.sessions:
                 raise KeyError(f"Unknown session_id: {session_id}")
             session = self.sessions[session_id]
+            if not trusted:
+                self._require_access(session, session_id, director, scope)
             if session.get("status") in ("queued", "running"):
                 raise RuntimeError(
                     f"Session {session_id} is currently {session['status']}; "
@@ -496,14 +827,26 @@ class SessionManager:
                 session["pending_approval_id"] = None
                 session["error"] = None
                 session["updated_at"] = _utc_now()
+            max_turns = int(self.config.get("max_turns") or 0)
+            if max_turns > 0 and int(session.get("turns", 0)) >= max_turns:
+                raise RuntimeError(
+                    f"Session {session_id} reached max_turns={max_turns}; "
+                    "raise the limit via babysitter_config or start a new session."
+                )
         else:
             if not provider or not external_session_id:
                 raise ValueError(
                     "Provide either 'session_id' or both 'provider' and 'external_session_id'."
                 )
-            provider = provider.lower()
-            if provider not in providers.SUPPORTED_PROVIDERS:
+            provider = providers.normalize_provider(provider)
+            if not providers.is_supported(provider):
                 raise ValueError(f"Unsupported provider: {provider}")
+            session_mode = mode or self._default_mode(provider)
+            providers.mode_flags(provider, session_mode)
+            explicit_model = model or self.config.get("default_models", {}).get(provider)
+            decision = self._resolve_model_for(
+                provider, explicit_model=explicit_model, tier=str(tier) if tier else None
+            )
             session_id = f"ses_{uuid.uuid4().hex[:10]}"
             now = _utc_now()
             session = {
@@ -511,12 +854,19 @@ class SessionManager:
                 "name": f"{provider}-{external_session_id[:8]}",
                 "provider": provider,
                 "cwd": cwd or os.getcwd(),
-                "model": model or self.config.get("default_models", {}).get(provider),
+                "mode": session_mode,
+                "model": decision.get("model"),
+                "tier": decision.get("tier"),
+                "backend": decision.get("backend"),
+                "director": self._norm_director(director),
+                "routing_rule": decision.get("rule"),
                 "effort": effort,
                 "external_session_id": external_session_id,
                 "status": "queued",
                 "created_at": now,
                 "updated_at": now,
+                "finished_at": None,
+                "acknowledged": True,
                 "last_message": "",
                 "exit_code": None,
                 "error": None,
@@ -525,14 +875,25 @@ class SessionManager:
             }
             self.sessions[session_id] = session
 
-        if model is not None:
+        session_provider = str(session.get("provider", "mock"))
+        if tier is not None:
+            decision = self._resolve_model_for(
+                session_provider, explicit_model=model, tier=str(tier)
+            )
+            session["model"] = decision.get("model")
+            session["tier"] = decision.get("tier")
+            session["backend"] = decision.get("backend")
+            session["routing_rule"] = decision.get("rule")
+        elif model is not None:
             session["model"] = model
+            if not session.get("backend"):
+                session["backend"] = models.detect_for_provider(session_provider)["backend"]
         if effort is not None:
             session["effort"] = effort
         if cwd is not None:
             session["cwd"] = cwd
         if mode is not None:
-            providers.mode_flags(str(session.get("provider", "mock")), mode)
+            providers.mode_flags(session_provider, mode)
             session["mode"] = mode
             session["updated_at"] = _utc_now()
 
@@ -549,6 +910,7 @@ class SessionManager:
                 reason=decision.reason,
                 payload={
                     "provider": session["provider"],
+                    "director": session.get("director"),
                     "cwd": session["cwd"],
                     "prompt": prompt,
                     "model": session.get("model"),
@@ -582,6 +944,8 @@ class SessionManager:
         mode: str,
         prompt: str | None = None,
         trusted: bool = False,
+        director: str | None = None,
+        scope: str | None = None,
     ) -> dict[str, Any]:
         """Put a session in `mode`, from its next turn.
 
@@ -591,6 +955,8 @@ class SessionManager:
         if session_id not in self.sessions:
             raise KeyError(f"Unknown session_id: {session_id}")
         session = self.sessions[session_id]
+        if not trusted:
+            self._require_access(session, session_id, director, scope)
         provider = str(session.get("provider", "mock"))
         providers.mode_flags(provider, mode)
 
@@ -613,6 +979,7 @@ class SessionManager:
                 ),
                 payload={
                     "provider": provider,
+                    "director": session.get("director"),
                     "cwd": session.get("cwd"),
                     "prompt": prompt or "",
                     "model": session.get("model"),
@@ -660,6 +1027,8 @@ class SessionManager:
                 session_id=session_id,
                 mode=mode,
                 trusted=trusted,
+                director=director,
+                scope=scope,
             )
 
         return {
@@ -678,11 +1047,14 @@ class SessionManager:
         model: str,
         effort: str | None = None,
         prompt: str | None = None,
+        director: str | None = None,
+        scope: str | None = None,
     ) -> dict[str, Any]:
         """Update a session's model/effort and optionally trigger a continuation turn."""
         if session_id not in self.sessions:
             raise KeyError(f"Unknown session_id: {session_id}")
         session = self.sessions[session_id]
+        self._require_access(session, session_id, director, scope)
         old_model = session.get("model")
         session["model"] = model
         if effort is not None:
@@ -695,7 +1067,14 @@ class SessionManager:
         self._save_sessions()
 
         if prompt and prompt.strip():
-            return await self.send(prompt=prompt, session_id=session_id, model=model, effort=effort)
+            return await self.send(
+                prompt=prompt,
+                session_id=session_id,
+                model=model,
+                effort=effort,
+                director=director,
+                scope=scope,
+            )
         return {
             "session": _compact_session(session),
             "switched_from": old_model,
@@ -709,26 +1088,33 @@ class SessionManager:
         provider: str | None = None,
         status_filter: str | None = None,
         limit: int = 100,
+        director: str | None = None,
+        scope: str | None = None,
     ) -> dict[str, Any]:
-        """Return session list and summary counts."""
+        """Return session list and summary counts, scoped to the calling director."""
         if session_id:
             if session_id not in self.sessions:
                 raise KeyError(f"Unknown session_id: {session_id}")
             session = dict(self.sessions[session_id])
+            self._require_access(session, session_id, director, scope)
             return {"session": session, "summary": _session_line(session)}
 
-        items = list(self.sessions.values())
+        source = list(self.sessions.values())
+        if self._norm_director(director) and not self._scope_all(scope):
+            source = [s for s in source if self._can_access(s, director, scope)]
+        items = source
         if provider:
             items = [s for s in items if s.get("provider") == provider.lower()]
         if status_filter:
             items = [s for s in items if s.get("status") == status_filter]
         items.sort(key=lambda s: s.get("updated_at") or "", reverse=True)
 
-        counts = self._status_counts()
+        counts = self._status_counts(director, scope)
 
         return {
-            "total": len(self.sessions),
+            "total": len(source),
             "active_slots": self._active_slots,
+            "active_by_director": dict(self._active_by_director),
             "max_concurrent": int(self.config.get("max_concurrent", 16)),
             "counts": counts,
             "summary": _counts_line(counts, self._active_slots, int(self.config.get("max_concurrent", 16))),
@@ -740,6 +1126,8 @@ class SessionManager:
         session_id: str | None = None,
         external_log_path: str | None = None,
         tail: int = 40,
+        director: str | None = None,
+        scope: str | None = None,
     ) -> dict[str, Any]:
         """Read the last `tail` events for a managed session or external log file."""
         if external_log_path:
@@ -754,6 +1142,7 @@ class SessionManager:
             raise ValueError("Provide either 'session_id' or 'external_log_path'.")
         if session_id not in self.sessions:
             raise KeyError(f"Unknown session_id: {session_id}")
+        self._require_access(self.sessions[session_id], session_id, director, scope)
 
         log_file = self.logs_dir / f"{session_id}.jsonl"
         if not log_file.is_file():
@@ -790,6 +1179,8 @@ class SessionManager:
         timeout_seconds: float = 300.0,
         until: str = "all_done",
         stop_on_approval: bool = True,
+        director: str | None = None,
+        scope: str | None = None,
     ) -> dict[str, Any]:
         """Block until watched sessions finish, need approval, or the timeout elapses."""
         if until not in ("all_done", "any_done", "any_approval"):
@@ -799,12 +1190,14 @@ class SessionManager:
             for sid in session_ids:
                 if sid not in self.sessions:
                     raise KeyError(f"Unknown session_id: {sid}")
+                self._require_access(self.sessions[sid], sid, director, scope)
             targets = list(session_ids)
         else:
             targets = [
                 sid
                 for sid, s in self.sessions.items()
                 if s.get("status") in ("queued", "running", "waiting_approval")
+                and self._can_access(s, director, scope)
             ]
 
         if not targets:
@@ -854,7 +1247,7 @@ class SessionManager:
             waited = round(time.monotonic() - (deadline - float(timeout_seconds)), 2)
 
         sessions = [_compact_session(self.sessions[sid]) for sid in targets if sid in self.sessions]
-        counts = self._status_counts()
+        counts = self._status_counts(director, scope)
         reason_text = {
             "all_finished": "all watched sessions finished",
             "one_finished": "a watched session finished",
@@ -871,25 +1264,38 @@ class SessionManager:
             "counts": counts,
         }
 
-    def _status_counts(self) -> dict[str, int]:
+    def _status_counts(
+        self, director: str | None = None, scope: str | None = None
+    ) -> dict[str, int]:
         counts: dict[str, int] = {}
+        scoped = self._norm_director(director) and not self._scope_all(scope)
         for s in self.sessions.values():
+            if scoped and not self._can_access(s, director, scope):
+                continue
             st = str(s.get("status", "unknown"))
             counts[st] = counts.get(st, 0) + 1
         return counts
 
-    async def stop(self, session_id: str | None = None, stop_all: bool = False) -> dict[str, Any]:
-        """Stop one session or all queued/running sessions."""
+    async def stop(
+        self,
+        session_id: str | None = None,
+        stop_all: bool = False,
+        director: str | None = None,
+        scope: str | None = None,
+    ) -> dict[str, Any]:
+        """Stop one session or all queued/running sessions (scoped to director)."""
         targets: list[str]
         if stop_all:
             targets = [
                 sid
                 for sid, s in self.sessions.items()
                 if s.get("status") in ("queued", "running", "waiting_approval")
+                and self._can_access(s, director, scope)
             ]
         elif session_id:
             if session_id not in self.sessions:
                 raise KeyError(f"Unknown session_id: {session_id}")
+            self._require_access(self.sessions[session_id], session_id, director, scope)
             targets = [session_id]
         else:
             raise ValueError("Provide 'session_id' or set 'all=true'.")
@@ -929,15 +1335,80 @@ class SessionManager:
             "summary": f"Stopped {len(stopped_ids)} session(s): {', '.join(stopped_ids) or 'none'}",
         }
 
-    def list_approvals(self, status_filter: str = "pending") -> dict[str, Any]:
-        """List pending or all risky approval requests."""
+    def _approval_director(self, approval: dict[str, Any]) -> str | None:
+        payload = approval.get("payload") or {}
+        direct = str(payload.get("director") or "").strip().lower()
+        if direct:
+            return direct
+        session = self.sessions.get(str(approval.get("session_id") or ""))
+        if session:
+            return self._session_director(session)
+        return None
+
+    def inbox(
+        self,
+        ack: bool = False,
+        limit: int = 50,
+        director: str | None = None,
+        scope: str | None = None,
+    ) -> dict[str, Any]:
+        """Non-blocking completion inbox: finished/failed/approval-needed sessions."""
+        terminal = ("completed", "failed", "waiting_approval")
+        items = [
+            s
+            for s in self.sessions.values()
+            if s.get("status") in terminal
+            and not bool(s.get("acknowledged", True))
+            and self._can_access(s, director, scope)
+        ]
+        items.sort(key=lambda s: s.get("finished_at") or s.get("updated_at") or "", reverse=True)
+        rows = []
+        counts: dict[str, int] = {}
+        for s in items[:limit]:
+            counts[str(s.get("status"))] = counts.get(str(s.get("status")), 0) + 1
+            row = _compact_session(s)
+            row["summary_line"] = _session_line(s)
+            rows.append(row)
+        if ack and items:
+            for s in items:
+                s["acknowledged"] = True
+            self._save_sessions()
+        breakdown = ", ".join(f"{n} {st}" for st, n in counts.items())
+        summary = (
+            f"{len(items)} unacknowledged event(s)"
+            + (f" ({breakdown})" if breakdown else "")
+            + (" — marked acknowledged" if ack and items else "")
+        )
+        return {
+            "summary": summary,
+            "count": len(items),
+            "acknowledged": bool(ack and items),
+            "events": rows,
+            "counts": self._status_counts(),
+        }
+
+    def list_approvals(
+        self,
+        status_filter: str = "pending",
+        director: str | None = None,
+        scope: str | None = None,
+    ) -> dict[str, Any]:
+        """List pending or all risky approval requests (scoped to director)."""
         items = list(self.approvals.values())
         if status_filter and status_filter != "all":
             items = [a for a in items if a.get("status") == status_filter]
+        scoped = self._norm_director(director) and not self._scope_all(scope)
+        if scoped:
+            items = [a for a in items if self._approval_director(a) in (None, self._norm_director(director))]
         # Newest first, then pending items pulled to the front.
         items.sort(key=lambda a: a.get("created_at") or "", reverse=True)
         items.sort(key=lambda a: 0 if a.get("status") == "pending" else 1)
-        compact = [_compact_approval(a) for a in items]
+        compact = []
+        for a in items:
+            row = _compact_approval(a)
+            if not row.get("director"):
+                row["director"] = self._approval_director(a)
+            compact.append(row)
         pending = [a for a in compact if a.get("status") == "pending"]
         summary = (
             f"{len(pending)} pending approval(s)"
@@ -950,6 +1421,8 @@ class SessionManager:
         approval_id: str,
         decision: str,
         note: str | None = None,
+        director: str | None = None,
+        scope: str | None = None,
     ) -> dict[str, Any]:
         """Approve or deny a pending approval and auto-resume if approved."""
         if approval_id not in self.approvals:
@@ -959,6 +1432,14 @@ class SessionManager:
             raise ValueError("decision must be 'approve' or 'deny'.")
 
         approval = self.approvals[approval_id]
+        owner = self._approval_director(approval)
+        if (
+            self._norm_director(director)
+            and not self._scope_all(scope)
+            and owner is not None
+            and owner != self._norm_director(director)
+        ):
+            raise KeyError(f"Unknown approval_id: {approval_id}")
         if approval["status"] != "pending":
             if approval.get("auto_denied"):
                 session = self.sessions.get(approval["session_id"])
@@ -1085,6 +1566,15 @@ class SessionManager:
         default_modes: dict[str, str] | None = None,
         extra_allow_patterns: list[str] | None = None,
         extra_deny_patterns: list[str] | None = None,
+        model_policy: dict[str, Any] | None = None,
+        notify_webhook_url: str | None = None,
+        custom_providers: list[dict[str, Any]] | None = None,
+        update_repo: str | None = None,
+        update_channel: str | None = None,
+        update_auto_check: bool | None = None,
+        update_check_interval: int | None = None,
+        max_turns: int | None = None,
+        director_defaults: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Get or update manager configuration."""
         if max_concurrent is not None:
@@ -1099,18 +1589,66 @@ class SessionManager:
             merged = dict(self.config.get("default_models", {}))
             merged.update(default_models)
             self.config["default_models"] = merged
+        if default_modes is not None:
+            merged_modes = dict(self.config.get("default_modes", {}))
+            merged_modes.update(default_modes)
+            self.config["default_modes"] = merged_modes
         if extra_allow_patterns is not None:
             self.config["extra_allow_patterns"] = list(extra_allow_patterns)
         if extra_deny_patterns is not None:
             self.config["extra_deny_patterns"] = list(extra_deny_patterns)
+        if model_policy is not None:
+            merged_policy = dict(self.config.get("model_policy") or {})
+            merged_policy.update(model_policy)
+            self.config["model_policy"] = merged_policy
+        if notify_webhook_url is not None:
+            self.config["notify_webhook_url"] = str(notify_webhook_url)
+        if custom_providers is not None:
+            self.config["custom_providers"] = list(custom_providers)
+            self._load_custom_providers()
+            self._write_provider_catalog()
+        if update_repo is not None:
+            self.config["update_repo"] = str(update_repo)
+        if update_channel is not None:
+            channel = str(update_channel)
+            if channel not in ("stable", "beta"):
+                raise ValueError("update_channel must be 'stable' or 'beta'.")
+            self.config["update_channel"] = channel
+        if update_auto_check is not None:
+            self.config["update_auto_check"] = bool(update_auto_check)
+        if update_check_interval is not None:
+            interval = int(update_check_interval)
+            if interval < 0:
+                raise ValueError("update_check_interval must be >= 0 seconds.")
+            self.config["update_check_interval"] = interval
+        if max_turns is not None:
+            limit = int(max_turns)
+            if limit < 0:
+                raise ValueError("max_turns must be >= 0 (0 means unlimited).")
+            self.config["max_turns"] = limit
+        if director_defaults is not None:
+            merged_directors = dict(self.config.get("director_defaults") or {})
+            for name, spec in director_defaults.items():
+                key = str(name).strip().lower()
+                if spec is None:
+                    merged_directors.pop(key, None)
+                elif isinstance(spec, dict):
+                    merged_directors[key] = dict(spec)
+            self.config["director_defaults"] = merged_directors
+            async with self._slot_cond:
+                self._slot_cond.notify_all()
 
         self._save_config()
+        merged = models.merged_policy(self.config.get("model_policy"))
         return {
             **self.config,
+            "effective_model_policy": merged,
             "summary": (
                 f"Config: max_concurrent={self.config.get('max_concurrent')}, "
                 f"permission_mode={self.config.get('permission_mode')}, "
                 f"default_models={self.config.get('default_models') or '{}'}, "
+                f"auto_route={merged.get('auto_route')}, default_tier={merged.get('default_tier')}, "
+                f"frontier_delegate={merged.get('frontier_delegate')}, "
                 f"custom rules: {len(self.config.get('extra_allow_patterns') or [])} allow / "
                 f"{len(self.config.get('extra_deny_patterns') or [])} deny"
             ),
@@ -1122,9 +1660,137 @@ class SessionManager:
 
     # -- the two callers' paths --
 
-    async def call_tool(self, tool: str, args: dict[str, Any]) -> dict[str, Any]:
-        """A tool call from the model: policy and approval gates apply."""
+    def provider_report(self, provider: str | None = None, probe: bool = False) -> dict[str, Any]:
+        """Installed providers, capabilities, models, and detected backend/model."""
+        return providers.list_providers(
+            probe=probe,
+            provider=provider,
+            policy=models.merged_policy(self.config.get("model_policy")),
+        )
+
+    def resolve_model_report(
+        self,
+        provider: str | None = None,
+        tier: str | None = None,
+        model: str | None = None,
+        action: str = "resolve",
+    ) -> dict[str, Any]:
+        """Explain model detection, policy, or a resolved routing decision."""
+        policy = models.merged_policy(self.config.get("model_policy"))
+        if action == "policy":
+            return {
+                "summary": f"Model policy: auto_route={policy.get('auto_route')}, default_tier={policy.get('default_tier')}, frontier_delegate={policy.get('frontier_delegate')}, deepseek={policy.get('deepseek_model')}, minimax={policy.get('minimax_model')}",
+                "policy": policy,
+            }
+        if action == "detect":
+            if provider:
+                detection = models.detect_for_provider(providers.normalize_provider(provider))
+                return {
+                    "summary": f"{provider}: backend={detection['backend']}, model={detection['detected_model'] or 'unknown'} (source: {detection['source']})",
+                    "detected": detection,
+                }
+            names = [n for n in providers.list_provider_names() if n != "mock"]
+            detected = models.detect_all(names)
+            parts = [f"{name}->{info['backend']}" for name, info in detected.items()]
+            return {
+                "summary": "Detected backends: " + ", ".join(parts),
+                "detected": detected,
+            }
+        if action == "resolve":
+            if not provider:
+                raise ValueError("provider is required for action='resolve'.")
+            canonical = providers.normalize_provider(provider)
+            decision = models.resolve_model(
+                canonical,
+                tier=tier or str(policy.get("default_tier") or "cheap"),
+                explicit_model=model,
+                policy=policy,
+            )
+            model_text = decision["model"] or "director (no worker model)"
+            return {
+                "summary": (
+                    f"{canonical} [{decision['backend']}] tier={decision['tier']} -> "
+                    f"{model_text} ({decision['rule']}): {decision['reason']}"
+                ),
+                "decision": decision,
+                "policy": policy,
+            }
+        raise ValueError("action must be 'resolve', 'detect', or 'policy'.")
+
+    async def handle_update(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Check, apply, or report the GitHub auto-updater."""
+        import updater
+
+        action = str(args.get("action") or "check")
+        repo = str(args.get("repo") or self.config.get("update_repo") or updater.DEFAULT_REPO)
+        channel = str(args.get("channel") or self.config.get("update_channel") or updater.DEFAULT_CHANNEL)
+        root = updater.repo_root()
+        if action == "status":
+            res = updater.status(root=root, state_dir=self.state_dir)
+            return {"summary": res["summary"], "status": res}
+        if action == "check":
+            res = await asyncio.to_thread(
+                updater.check_for_update,
+                root=root,
+                repo=repo,
+                channel=channel,
+            )
+            self._write_update_status(res)
+            if res.get("error") and not res.get("release"):
+                summary = f"Update check failed: {res['error']}"
+            elif res.get("available"):
+                rel = res.get("release") or {}
+                summary = (
+                    f"Update available: {res['current_version']} -> {res['latest_version']} "
+                    f"({channel}). Run babysitter_update action='apply' to install."
+                )
+            else:
+                summary = (
+                    f"Already up to date on {res['current_version']} "
+                    f"(latest {res.get('latest_version')}, channel {channel})."
+                )
+            return {"summary": summary, "update": res, **res}
+        if action == "apply":
+            res = await asyncio.to_thread(
+                updater.apply_update,
+                root=root,
+                repo=repo,
+                channel=channel,
+                force=bool(args.get("force", False)),
+                target_version=args.get("version"),
+                state_dir=self.state_dir,
+                restart_daemon=False,
+            )
+            status_payload = {
+                "current_version": res.get("current_version"),
+                "latest_version": res.get("latest_version"),
+                "available": False if res.get("updated") else None,
+                "channel": channel,
+                "repo": repo,
+                "checked_at": _utc_now(),
+                "last_apply": res,
+            }
+            self._write_update_status(status_payload)
+            if res.get("updated"):
+                # Let this RPC response flush before the daemon exits; the next
+                # tool call auto-starts the daemon with the new code.
+                threading.Timer(0.8, updater.stop_daemon, args=(self.state_dir,)).start()
+                res.setdefault(
+                    "note",
+                    "Daemon will restart automatically; the next tool call starts the updated version.",
+                )
+            return res
+        raise ValueError("action must be 'check', 'apply', or 'status'.")
+
+    async def call_tool(
+        self,
+        tool: str,
+        args: dict[str, Any],
+        director: str | None = None,
+    ) -> dict[str, Any]:
+        """A tool call from the model: policy, approval gates, and director scope apply."""
         name = str(tool)
+        scope = args.get("scope")
         if name == "babysitter_spawn":
             tasks = args.get("tasks")
             if not tasks:
@@ -1137,23 +1803,32 @@ class SessionManager:
                         "effort": args.get("effort"),
                         "name": args.get("name"),
                         "mode": args.get("mode"),
+                        "tier": args.get("tier"),
                     }
                 ]
-            return await self.spawn(list(tasks))
+            return await self.spawn(list(tasks), director=director)
         if name == "babysitter_status":
             return self.status(
                 session_id=args.get("session_id"),
                 provider=args.get("provider"),
                 status_filter=args.get("status"),
                 limit=int(args.get("limit", 100)),
+                director=director,
+                scope=scope,
             )
         if name == "babysitter_approvals":
-            return self.list_approvals(status_filter=str(args.get("status", "pending")))
+            return self.list_approvals(
+                status_filter=str(args.get("status", "pending")),
+                director=director,
+                scope=scope,
+            )
         if name == "babysitter_decide":
             return await self.decide_approval(
                 approval_id=str(args["approval_id"]),
                 decision=str(args["decision"]),
                 note=args.get("note"),
+                director=director,
+                scope=scope,
             )
         if name == "babysitter_set_mode":
             return await self.set_mode(
@@ -1161,6 +1836,8 @@ class SessionManager:
                 mode=str(args["mode"]),
                 prompt=args.get("prompt"),
                 trusted=False,
+                director=director,
+                scope=scope,
             )
         if name == "babysitter_send":
             return await self.send(
@@ -1173,6 +1850,9 @@ class SessionManager:
                 effort=args.get("effort"),
                 mode=args.get("mode"),
                 trusted=False,
+                tier=args.get("tier"),
+                director=director,
+                scope=scope,
             )
         if name == "babysitter_switch_model":
             return await self.switch_model(
@@ -1180,6 +1860,8 @@ class SessionManager:
                 model=str(args["model"]),
                 effort=args.get("effort"),
                 prompt=args.get("prompt"),
+                director=director,
+                scope=scope,
             )
         if name == "babysitter_wait":
             raw_ids = args.get("session_ids") or []
@@ -1190,17 +1872,23 @@ class SessionManager:
                 timeout_seconds=float(args.get("timeout_seconds", 300)),
                 until=str(args.get("until", "all_done")),
                 stop_on_approval=bool(args.get("stop_on_approval", True)),
+                director=director,
+                scope=scope,
             )
         if name == "babysitter_logs":
             return self.logs(
                 session_id=args.get("session_id"),
                 external_log_path=args.get("external_log_path"),
                 tail=int(args.get("tail", 40)),
+                director=director,
+                scope=scope,
             )
         if name == "babysitter_stop":
             return await self.stop(
                 session_id=args.get("session_id"),
                 stop_all=bool(args.get("all", False)),
+                director=director,
+                scope=scope,
             )
         if name == "babysitter_config":
             return await self.update_config(
@@ -1210,7 +1898,39 @@ class SessionManager:
                 default_modes=args.get("default_modes"),
                 extra_allow_patterns=args.get("extra_allow_patterns"),
                 extra_deny_patterns=args.get("extra_deny_patterns"),
+                model_policy=args.get("model_policy"),
+                notify_webhook_url=args.get("notify_webhook_url"),
+                custom_providers=args.get("custom_providers"),
+                update_repo=args.get("update_repo"),
+                update_channel=args.get("update_channel"),
+                update_auto_check=args.get("update_auto_check"),
+                update_check_interval=args.get("update_check_interval"),
+                max_turns=args.get("max_turns"),
+                director_defaults=args.get("director_defaults"),
             )
+        if name == "babysitter_inbox":
+            return self.inbox(
+                ack=bool(args.get("ack", False)),
+                limit=int(args.get("limit", 50)),
+                director=director,
+                scope=scope,
+            )
+        if name == "babysitter_providers":
+            probe = bool(args.get("probe", False))
+            return await asyncio.to_thread(
+                self.provider_report,
+                args.get("provider"),
+                probe,
+            )
+        if name == "babysitter_model":
+            return self.resolve_model_report(
+                provider=args.get("provider"),
+                tier=args.get("tier"),
+                model=args.get("model"),
+                action=str(args.get("action") or "resolve"),
+            )
+        if name == "babysitter_update":
+            return await self.handle_update(args)
         if name == "babysitter_discover":
             rows = await asyncio.to_thread(
                 providers.discover_existing_sessions,
@@ -1249,7 +1969,12 @@ class SessionManager:
                 effort=args.get("effort"),
                 mode=args.get("mode"),
                 trusted=True,
+                tier=args.get("tier"),
             )
+        if name == "update":
+            return await self.handle_update(args)
+        if name == "inbox":
+            return self.inbox(ack=bool(args.get("ack", False)), limit=int(args.get("limit", 50)))
         if name == "set_mode":
             return await self.set_mode(
                 session_id=str(args["session_id"]),

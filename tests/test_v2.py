@@ -1,0 +1,1761 @@
+"""Comprehensive v2 tests: model routing, provider registry, updater,
+non-blocking inbox, webhooks, MCP tools, installers, and board assets."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import hashlib
+import http.server
+import io
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+import unittest
+import zipfile
+from pathlib import Path
+from unittest import mock
+
+PLUGIN_DIR = Path(__file__).resolve().parent.parent
+SERVER_DIR = PLUGIN_DIR / "server"
+TESTS_DIR = Path(__file__).resolve().parent
+for p in (str(SERVER_DIR), str(TESTS_DIR), str(PLUGIN_DIR / "scripts")):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+import install_agents as installer_agents  # noqa: E402
+import models  # noqa: E402
+import providers  # noqa: E402
+import updater  # noqa: E402
+from manager import SessionManager  # noqa: E402
+from test_babysitter import McpStdioClient, _stop_daemon, _daemon_post  # noqa: E402
+
+
+def _make_home(files: dict[str, str]) -> Path:
+    home = Path(tempfile.mkdtemp(prefix="baby-home-"))
+    for rel, text in files.items():
+        p = home / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+    return home
+
+
+def _cleanup_home(home: Path) -> None:
+    shutil.rmtree(home, ignore_errors=True)
+
+
+class ModelRoutingTests(unittest.TestCase):
+    def test_fingerprint_backend_cases(self) -> None:
+        cases = [
+            ("https://api.deepseek.com/v1", "deepseek"),
+            ("https://api.minimax.chat/v1", "minimax"),
+            ("MiniMax-M2", "minimax"),
+            ("kimi-k2 via moonshot", "moonshot"),
+            ("https://open.bigmodel.cn/api/paas/v4", "zhipu"),
+            ("https://dashscope.aliyuncs.com/compatible-mode", "qwen"),
+            ("generativelanguage.googleapis.com", "google"),
+            ("https://openrouter.ai/api/v1", "openrouter"),
+            ("http://localhost:11434/v1", "local"),
+            ("https://api.anthropic.com", "anthropic"),
+            ("https://api.openai.com/v1", "openai"),
+            ("totally unknown", "unknown"),
+            ("", "unknown"),
+        ]
+        for hint, expected in cases:
+            self.assertEqual(models.fingerprint_backend(hint), expected, hint)
+
+    def test_deepseek_rule_via_env(self) -> None:
+        env = {"ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic", "ANTHROPIC_MODEL": "deepseek-chat"}
+        home = _make_home({})
+        try:
+            for tier in ("cheap", "standard"):
+                decision = models.resolve_model("claude", tier=tier, env=env, home=home)
+                self.assertEqual(decision["backend"], "deepseek")
+                self.assertEqual(decision["model"], "deepseek-flash")
+                self.assertEqual(decision["rule"], "deepseek_flash")
+                self.assertEqual(decision["owner"], "worker")
+        finally:
+            _cleanup_home(home)
+
+    def test_minimax_rule_via_cc_switch(self) -> None:
+        cc = {
+            "claude": {
+                "current": "mm",
+                "providers": {
+                    "anthropic": {"settingsConfig": {"env": {"ANTHROPIC_BASE_URL": "https://api.anthropic.com"}}},
+                    "mm": {"settingsConfig": {"env": {"ANTHROPIC_BASE_URL": "https://api.minimax.io/anthropic",
+                                                     "ANTHROPIC_MODEL": "MiniMax-M2"}}},
+                },
+            }
+        }
+        home = _make_home({".cc-switch/config.json": json.dumps(cc)})
+        try:
+            detected = models.detect_for_provider("claude", env={}, home=home)
+            self.assertEqual(detected["backend"], "minimax")
+            self.assertIn("cc-switch", detected["source"])
+            decision = models.resolve_model("claude", tier="cheap", env={}, home=home)
+            self.assertEqual(decision["model"], "m3.1-flash")
+            self.assertEqual(decision["rule"], "minimax_cheapest_flash")
+        finally:
+            _cleanup_home(home)
+
+    def test_cc_switch_deepseek_current_provider(self) -> None:
+        cc = {
+            "claude": {
+                "currentProvider": "ds",
+                "providers": {"ds": {"name": "DeepSeek", "config": {"baseUrl": "https://api.deepseek.com"}}},
+            }
+        }
+        home = _make_home({".cc-switch/config.json": json.dumps(cc)})
+        try:
+            decision = models.resolve_model("claude", tier="cheap", env={}, home=home)
+            self.assertEqual(decision["backend"], "deepseek")
+            self.assertEqual(decision["model"], "deepseek-flash")
+        finally:
+            _cleanup_home(home)
+
+    def test_codex_toml_detects_deepseek_and_minimax(self) -> None:
+        for base_url, expected_backend, expected_model in [
+            ("https://api.deepseek.com/v1", "deepseek", "deepseek-flash"),
+            ("https://api.minimax.io/v1", "minimax", "m3.1-flash"),
+        ]:
+            home = _make_home({
+                ".codex/config.toml": f'model = "some-model"\nmodel_provider = "custom"\n\n[model_providers.custom]\nbase_url = "{base_url}"\n',
+            })
+            try:
+                decision = models.resolve_model("codex", tier="cheap", env={}, home=home)
+                self.assertEqual(decision["backend"], expected_backend)
+                self.assertEqual(decision["model"], expected_model)
+            finally:
+                _cleanup_home(home)
+
+    def test_claude_settings_env_detection(self) -> None:
+        settings = {"env": {"ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic"}, "model": "deepseek-chat"}
+        home = _make_home({".claude/settings.json": json.dumps(settings)})
+        try:
+            info = models.detect_for_provider("claude", env={}, home=home)
+            self.assertEqual(info["backend"], "deepseek")
+            self.assertEqual(info["detected_model"], "deepseek-chat")
+            self.assertIn("settings.json", info["source"])
+        finally:
+            _cleanup_home(home)
+
+    def test_frontier_goes_to_director_or_m4(self) -> None:
+        env = {"MINIMAX_BASE_URL": "https://api.minimax.io/v1"}
+        home = _make_home({})
+        try:
+            decision = models.resolve_model("minimax", tier="frontier", env=env, home=home)
+            self.assertEqual(decision["owner"], "director")
+            self.assertIsNone(decision["model"])
+            self.assertEqual(decision["rule"], "frontier_director")
+            self.assertEqual(decision["backend"], "minimax")
+
+            delegated = models.resolve_model(
+                "minimax", tier="frontier", env=env, home=home,
+                policy={"frontier_delegate": True},
+            )
+            self.assertEqual(delegated["owner"], "worker")
+            self.assertEqual(delegated["model"], "m4")
+            self.assertEqual(delegated["rule"], "frontier_m4_fallback")
+        finally:
+            _cleanup_home(home)
+
+    def test_explicit_model_bypasses_rules(self) -> None:
+        env = {"ANTHROPIC_BASE_URL": "https://api.deepseek.com"}
+        home = _make_home({})
+        try:
+            decision = models.resolve_model("claude", tier="cheap", explicit_model="my-model", env=env, home=home)
+            self.assertEqual(decision["model"], "my-model")
+            self.assertEqual(decision["rule"], "explicit_model")
+            self.assertEqual(decision["backend"], "deepseek")
+        finally:
+            _cleanup_home(home)
+
+    def test_catalog_override_and_native_backends(self) -> None:
+        home = _make_home({})
+        try:
+            decision = models.resolve_model(
+                "claude", tier="cheap", env={}, home=home,
+                policy={"catalog": {"anthropic": {"cheap": "tiny-claude"}}},
+            )
+            self.assertEqual(decision["backend"], "anthropic")
+            self.assertEqual(decision["model"], "tiny-claude")
+            self.assertEqual(decision["rule"], "catalog_anthropic_cheap")
+            self.assertEqual(models.resolve_model("codex", tier="standard", env={}, home=home)["model"], "gpt-5")
+            self.assertEqual(models.resolve_model("gemini", tier="cheap", env={}, home=home)["model"], "gemini-flash")
+        finally:
+            _cleanup_home(home)
+
+    def test_unknown_tier_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            models.resolve_model("claude", tier="turbo")
+
+    def test_detect_all(self) -> None:
+        home = _make_home({})
+        try:
+            rows = models.detect_all(["claude", "codex", "kimi"], env={}, home=home)
+            self.assertEqual(set(rows), {"claude", "codex", "kimi"})
+            self.assertEqual(rows["claude"]["backend"], "anthropic")
+            self.assertEqual(rows["codex"]["backend"], "openai")
+            self.assertEqual(rows["kimi"]["backend"], "moonshot")
+        finally:
+            _cleanup_home(home)
+
+
+class ProviderRegistryTests(unittest.TestCase):
+    REQUIRED = {
+        "claude", "codex", "opencode", "kimi", "minimax", "pi", "omp",
+        "hermes", "openclaw", "copilot", "cursor", "agy", "gemini",
+        "qwen", "qoder", "codebuddy", "kilo", "cline", "continue", "crush",
+        "aider", "goose", "amp", "droid", "openhands", "grok", "mimo", "mock",
+    }
+
+    def test_all_requested_providers_registered(self) -> None:
+        names = set(providers.list_provider_names())
+        self.assertTrue(self.REQUIRED.issubset(names), self.REQUIRED - names)
+        self.assertEqual(names, self.REQUIRED)
+        self.assertEqual(len(names), 28)
+        # ChatGPT is not a separate CLI; it aliases the real OpenAI Codex CLI.
+        self.assertNotIn("chatgpt", names)
+        self.assertEqual(providers.normalize_provider("chatgpt"), "codex")
+        # Oh My Pi (omp) and Pi (pi) are distinct projects/binaries.
+        self.assertEqual(providers.get_spec("pi").binaries, ("pi",))
+        self.assertEqual(providers.get_spec("omp").binaries, ("omp",))
+        self.assertEqual(providers.get_spec("agy").binaries, ("agy",))
+        self.assertEqual(providers.get_spec("minimax").binaries, ("mcode",))
+        # No headless-CLI-less GUI apps in the worker registry.
+        self.assertFalse({"windsurf", "zed"} & names)
+
+    def test_aliases(self) -> None:
+        aliases = {
+            "claude-code": "claude",
+            "openai-codex": "codex",
+            "open-code": "opencode",
+            "kimi-code": "kimi",
+            "minimax-code": "minimax",
+            "oh-my-pi": "omp",
+            "ohmy-pi": "omp",
+            "pi-code": "pi",
+            "omp": "omp",
+            "chatgpt": "codex",
+            "antigravity": "agy",
+            "hermes-agent": "hermes",
+            "open-claw": "openclaw",
+            "github-copilot": "copilot",
+            "cursor-cli": "cursor",
+            "cursor-agent": "cursor",
+            "gemini-cli": "gemini",
+            "qwen-code": "qwen",
+            "factory": "droid",
+            "continue-cli": "continue",
+            "kimi-cli": "kimi",
+            "minimax-code": "minimax",
+            "mcode": "minimax",
+            "codebuddy-code": "codebuddy",
+            "tencent-codebuddy": "codebuddy",
+            "qoder-cli": "qoder",
+            "kilocode": "kilo",
+            "kilo-code": "kilo",
+            "mimo-code": "mimo",
+        }
+        for alias, canonical in aliases.items():
+            self.assertEqual(providers.normalize_provider(alias), canonical, alias)
+            self.assertTrue(providers.is_supported(alias), alias)
+
+    def test_every_declared_mode_has_flags_and_refusals(self) -> None:
+        for name in providers.list_provider_names():
+            modes = providers.available_modes(name)
+            self.assertIn("default", modes)
+            for mode in modes:
+                flags = providers.mode_flags(name, mode)
+                self.assertIsInstance(flags, list)
+            with self.assertRaises(ValueError) as ctx:
+                providers.mode_flags(name, "bypass")
+            self.assertIn(name if name != "mock" else "mock", str(ctx.exception))
+            self.assertIn("Available:", str(ctx.exception))
+
+    def test_build_command_for_every_provider(self) -> None:
+        mock_spec = providers.build_command("mock", "hello", ".", model="m")
+        self.assertEqual(mock_spec.argv[0], sys.executable)
+        with mock.patch("providers.resolve_cli_prefix", return_value=["agentcli"]):
+            for name in providers.list_provider_names():
+                if name == "mock":
+                    continue
+                spec = providers.build_command(name, "do the thing", ".", model="m1")
+                argv = spec.argv
+                self.assertEqual(argv[0], "agentcli", name)
+                self.assertIn("do the thing", argv, name)
+                # Model flag precedes model value for every adapter that accepts models.
+                pspec = providers.get_spec(name)
+                if pspec.model_flag:
+                    self.assertIn("m1", argv, name)
+                    idx = argv.index(pspec.model_flag[0])
+                    self.assertEqual(argv[idx + 1], "m1", name)
+
+    def test_every_provider_every_mode_flags_in_argv(self) -> None:
+        with mock.patch("providers.resolve_cli_prefix", return_value=["agentcli"]):
+            for name in providers.list_provider_names():
+                if name == "mock":
+                    continue
+                for mode in providers.available_modes(name):
+                    flags = providers.mode_flags(name, mode)
+                    spec = providers.build_command(name, "p", ".", mode=mode)
+                    # flags must appear as a contiguous block in argv
+                    if flags:
+                        joined = " ".join(spec.argv)
+                        self.assertIn(" ".join(flags), joined, f"{name}:{mode}: {spec.argv}")
+                    self.assertIn("p", spec.argv, f"{name}:{mode}")
+
+    def test_prompt_and_resume_flags(self) -> None:
+        with mock.patch("providers.resolve_cli_prefix", return_value=["agentcli"]):
+            kimi = providers.build_command("kimi", "hi", ".", external_session_id="sid-1")
+            self.assertIn("sid-1", kimi.argv)
+            self.assertIn("hi", kimi.argv)
+            cursor = providers.build_command("cursor", "hi", ".")
+            self.assertIn("--output-format", cursor.argv)
+            self.assertEqual(cursor.argv[cursor.argv.index("--output-format") + 1], "json")
+            goose = providers.build_command("goose", "hi", ".")
+            self.assertEqual(goose.argv[1], "run")
+            self.assertIn("--text", goose.argv)
+            aider = providers.build_command("aider", "fix it", ".", model="gpt-4o")
+            self.assertIn("--message", aider.argv)
+            self.assertIn("fix it", aider.argv)
+            gemini = providers.build_command("gemini", "hi", ".", mode="plan")
+            self.assertEqual(gemini.argv[gemini.argv.index("--approval-mode") + 1], "plan")
+            copilot = providers.build_command("copilot", "hi", ".", mode="default")
+            self.assertIn("--allow-all-tools", copilot.argv)
+            copilot_auto = providers.build_command("copilot", "hi", ".", mode="auto")
+            self.assertIn("--allow-all", copilot_auto.argv)
+            kimi = providers.build_command("kimi", "hi", ".", external_session_id="s1", model="k2")
+            self.assertEqual(kimi.argv[kimi.argv.index("--session") + 1], "s1")
+            self.assertIn("--output-format", kimi.argv)
+            self.assertEqual(kimi.argv[kimi.argv.index("--output-format") + 1], "stream-json")
+            mcode = providers.build_command("minimax", "hi", ".", mode="default", model="mm")
+            self.assertEqual(mcode.argv[1], "exec")
+            self.assertIn("--output-format", mcode.argv)
+            pi_cmd = providers.build_command("pi", "hi", ".", model="m", external_session_id="sid")
+            self.assertIn("--mode", pi_cmd.argv)
+            self.assertEqual(pi_cmd.argv[pi_cmd.argv.index("--mode") + 1], "json")
+            omp_cmd = providers.build_command("omp", "hi", ".", model="m", external_session_id="sid")
+            self.assertIn("--resume", omp_cmd.argv)
+            cline_cmd = providers.build_command("cline", "fix", ".", model="m")
+            self.assertEqual(cline_cmd.argv[0], "agentcli")
+            self.assertNotIn("-p", cline_cmd.argv)
+            self.assertIn("--json", cline_cmd.argv)
+            cn_cmd = providers.build_command("continue", "fix", ".")
+            self.assertIn("--format", cn_cmd.argv)
+            openclaw_cmd = providers.build_command("openclaw", "hi", ".", model="m")
+            self.assertEqual(openclaw_cmd.argv[1:3], ["agent", "--local"])
+            self.assertIn("--message", openclaw_cmd.argv)
+            self.assertEqual(openclaw_cmd.argv[openclaw_cmd.argv.index("--message") + 1], "hi")
+            self.assertIn("--json", openclaw_cmd.argv)
+            hermes_cmd = providers.build_command("hermes", "hi", ".", model="m")
+            self.assertIn("-z", hermes_cmd.argv)
+            cb_cmd = providers.build_command("codebuddy", "hi", ".", model="m", mode="plan")
+            self.assertEqual(cb_cmd.argv[cb_cmd.argv.index("--permission-mode") + 1], "plan")
+            qoder_cmd = providers.build_command("qoder", "hi", ".")
+            self.assertEqual(qoder_cmd.argv[qoder_cmd.argv.index("-p") + 1], "hi")
+            grok_cmd = providers.build_command("grok", "hi", ".")
+            self.assertEqual(grok_cmd.argv[grok_cmd.argv.index("--output-format") + 1], "streaming-json")
+            mimo_cmd = providers.build_command("mimo", "hi", ".")
+            self.assertEqual(mimo_cmd.argv[1], "run")
+            kilo_cmd = providers.build_command("kilo", "hi", ".")
+            self.assertEqual(kilo_cmd.argv[1], "run")
+
+    def test_existing_verified_commands_unchanged(self) -> None:
+        spec = providers.build_command(provider="claude", prompt="hi", cwd=".", mode="plan")
+        self.assertIn("--output-format", spec.argv)
+        self.assertEqual(spec.argv[spec.argv.index("--permission-mode") + 1], "plan")
+        codex = providers.build_command(provider="codex", prompt="again", cwd=".", mode="plan", external_session_id="abc")
+        self.assertLess(codex.argv.index("read-only"), codex.argv.index("resume"))
+        opencode = providers.build_command(provider="opencode", prompt="hi", cwd=".", mode="auto")
+        self.assertIn("--auto", opencode.argv)
+        self.assertEqual(providers.mode_flags("opencode", "plan"), ["--agent", "plan"])
+        with self.assertRaises(ValueError):
+            providers.mode_flags("opencode", "manual")
+
+    def test_parse_stream_fixtures(self) -> None:
+        fixtures = [
+            ("claude", json.dumps({"type": "assistant", "session_id": "s1", "message": {"content": [{"type": "text", "text": "hello"}]}}), "assistant", "s1", "hello"),
+            ("claude", json.dumps({"type": "result", "session_id": "s1", "result": "done"}), "result", "s1", "done"),
+            ("codex", json.dumps({"type": "item.completed", "threadId": "t1", "item": {"text": "codex says hi"}}), "item.completed", "t1", "codex says hi"),
+            ("opencode", json.dumps({"type": "text", "part": {"text": "opencode out"}}), "text", None, "opencode out"),
+            ("gemini", json.dumps({"response": "gemini answer", "session_id": "g1"}), "json", "g1", "gemini answer"),
+            ("cursor", json.dumps({"type": "result", "result": "cursor answer", "session_id": "c1"}), "result", "c1", "cursor answer"),
+            ("copilot", json.dumps({"type": "assistant.message", "data": {"content": "copilot answer"}}), "assistant.message", None, "copilot answer"),
+            ("kimi", json.dumps({"event": "message", "content": "kimi answer"}), "message", None, "kimi answer"),
+        ]
+        for provider, line, kind, sid, text in fixtures:
+            ev = providers.parse_stream_line(provider, line)
+            self.assertEqual(ev["kind"], kind, (provider, ev))
+            self.assertEqual(ev["session_id"], sid, (provider, ev))
+            self.assertEqual(ev["text"], text, (provider, ev))
+        plain = providers.parse_stream_line("kimi", "plain stdout line")
+        self.assertEqual(plain["kind"], "text")
+        self.assertEqual(plain["text"], "plain stdout line")
+        self.assertEqual(providers.parse_stream_line("x", "   ")["kind"], "empty")
+
+    def test_catalog_and_provider_info(self) -> None:
+        catalog = providers.provider_catalog()
+        names = {row["name"] for row in catalog}
+        self.assertEqual(names, set(providers.list_provider_names()))
+        by_name = {row["name"]: row for row in catalog}
+        for verified in ("claude", "codex", "opencode", "kimi", "pi", "omp", "hermes",
+                         "openclaw", "copilot", "gemini", "qwen", "cline", "continue",
+                         "crush", "aider", "openhands"):
+            self.assertFalse(by_name[verified]["experimental"], verified)
+        for experimental in ("cursor", "agy", "qoder", "codebuddy", "kilo", "grok", "mimo"):
+            self.assertTrue(by_name[experimental]["experimental"], experimental)
+        self.assertIn("--auto", by_name["kimi"]["mode_flags"]["auto"])
+        self.assertIn("--session", by_name["minimax"]["mode_flags"]["default"] or ["--session"])
+        # Every provider carries models metadata.
+        for row in catalog:
+            self.assertIn("models", row, row["name"])
+            self.assertIn("tiers", row["models"])
+            self.assertIn("known", row["models"])
+            self.assertIn("cheap", row["models"]["tiers"])
+            self.assertIn("standard", row["models"]["tiers"])
+            self.assertIn("frontier", row["models"]["tiers"])
+        self.assertEqual(by_name["kimi"]["models"]["tiers"]["cheap"], "kimi-flash")
+        self.assertEqual(by_name["minimax"]["models"]["tiers"]["cheap"], "m3.1-flash")
+        self.assertIn("m3.1-flash", by_name["minimax"]["models"]["known"])
+        self.assertIn(by_name["claude"]["models"]["backend"], models.BACKENDS)
+        self.assertEqual(models.models_for_backend("anthropic")["tiers"]["cheap"], "haiku")
+        self.assertEqual(models.models_for_backend("openai")["tiers"]["cheap"], "gpt-5-mini")
+        tmp_home = _make_home({})
+        try:
+            self.assertEqual(
+                models.models_for_provider("claude", env={}, home=tmp_home)["tiers"]["cheap"],
+                "haiku",
+            )
+        finally:
+            _cleanup_home(tmp_home)
+        info = providers.provider_info("mock", probe=False)
+        self.assertTrue(info["installed"])
+        self.assertEqual(info["display_name"], "Mock (tests)")
+        unknown = providers.provider_info("does-not-exist", probe=False)
+        self.assertFalse(unknown["supported"])
+
+    def test_custom_provider_registration(self) -> None:
+        providers.clear_custom_providers()
+        try:
+            spec = providers.register_custom_provider({
+                "name": "myagent",
+                "binaries": ["myagent"],
+                "modes": {"default": [], "plan": ["--plan"], "auto": "--auto --yes"},
+                "prompt_flag": ["-p"],
+                "model_flag": ["--model"],
+                "resume_flag": ["--resume"],
+                "output_args": ["--json"],
+                "install_hint": "npm i -g myagent",
+            })
+            self.assertEqual(spec.name, "myagent")
+            self.assertIn("myagent", providers.list_provider_names())
+            self.assertTrue(providers.is_supported("myagent"))
+            self.assertEqual(providers.mode_flags("myagent", "auto"), ["--auto", "--yes"])
+            with mock.patch("providers.resolve_cli_prefix", return_value=["myagent"]):
+                cmd = providers.build_command("myagent", "go", ".", model="x", external_session_id="s", mode="plan")
+                self.assertEqual(cmd.argv, ["myagent", "--plan", "--model", "x", "--resume", "s", "--json", "-p", "go"])
+            with self.assertRaises(ValueError):
+                providers.register_custom_provider({"name": "claude"})
+            with mock.patch("providers.resolve_cli_prefix", return_value=["myagent"]):
+                info = providers.provider_info("myagent", probe=False)
+            self.assertTrue(info["installed"])
+        finally:
+            providers.clear_custom_providers()
+
+    def test_env_cli_override(self) -> None:
+        old = os.environ.get("BABYSITTER_CLI_KIMI")
+        os.environ["BABYSITTER_CLI_KIMI"] = "/opt/custom/kimi-cli"
+        try:
+            self.assertEqual(providers.resolve_cli_prefix("kimi"), ["/opt/custom/kimi-cli"])
+        finally:
+            if old is None:
+                os.environ.pop("BABYSITTER_CLI_KIMI", None)
+            else:
+                os.environ["BABYSITTER_CLI_KIMI"] = old
+
+    def test_discovery_scans_multiple_providers(self) -> None:
+        home = Path(tempfile.mkdtemp(prefix="baby-disc-"))
+        try:
+            cases = [
+                (".claude/projects/proj1/ses1.jsonl", {"sessionId": "claude-1", "cwd": str(home), "type": "assistant", "message": {"content": [{"type": "text", "text": "claude hi"}]}}),
+                (".codex/sessions/2026/ses2.jsonl", {"session_id": "codex-1", "cwd": str(home), "type": "assistant", "text": "codex hi"}),
+                (".kimi/sessions/ses3.jsonl", {"session_id": "kimi-1", "cwd": str(home), "type": "assistant", "text": "kimi hi"}),
+                (".hermes/sessions/ses4.jsonl", {"session_id": "hermes-1", "cwd": str(home), "type": "assistant", "text": "hermes hi"}),
+            ]
+            for rel, payload in cases:
+                p = home / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+            with mock.patch.object(providers.Path, "home", return_value=home):
+                all_rows = providers.discover_existing_sessions("all", limit=50)
+                provs = {row["provider"] for row in all_rows}
+                self.assertTrue({"claude", "codex", "kimi", "hermes"}.issubset(provs), provs)
+                kimi_rows = providers.discover_existing_sessions("kimi", limit=10)
+                self.assertEqual(len(kimi_rows), 1)
+                self.assertEqual(kimi_rows[0]["external_session_id"], "kimi-1")
+                self.assertIn("kimi hi", kimi_rows[0]["preview"])
+            # Unknown provider filter yields nothing.
+            self.assertEqual(providers.discover_existing_sessions("nonexistent", limit=5), [])
+        finally:
+            shutil.rmtree(home, ignore_errors=True)
+
+
+def _release_json(tag: str, asset_url: str, digest: str | None = None, prerelease: bool = False, draft: bool = False) -> dict:
+    assets = []
+    if asset_url:
+        asset = {"name": f"agent-babysitter-{tag}.zip", "browser_download_url": asset_url, "size": 10}
+        if digest:
+            asset["digest"] = digest
+        assets.append(asset)
+    return {
+        "tag_name": tag,
+        "name": tag,
+        "draft": draft,
+        "prerelease": prerelease,
+        "html_url": f"https://github.com/example/releases/tag/{tag}",
+        "body": f"Notes for {tag}",
+        "published_at": "2026-12-01T00:00:00Z",
+        "zipball_url": asset_url,
+        "tarball_url": None,
+        "assets": assets,
+    }
+
+
+def _make_zip(files: dict[str, str], prefix: str = "agent-babysitter-new") -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        for rel, text in files.items():
+            zf.writestr(f"{prefix}/{rel}", text)
+    return buf.getvalue()
+
+
+def _make_tar(files: dict[str, str], prefix: str = "agent-babysitter-tar") -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for rel, text in files.items():
+            data = text.encode("utf-8")
+            info = tarfile.TarInfo(name=f"{prefix}/{rel}")
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+class UpdaterTests(unittest.TestCase):
+    def test_version_helpers(self) -> None:
+        self.assertEqual(updater.parse_version("v2.3.4"), (2, 3, 4))
+        self.assertEqual(updater.parse_version("2.3.4-beta.1"), (2, 3, 4))
+        self.assertTrue(updater.is_newer("2.0.0", "1.9.9"))
+        self.assertFalse(updater.is_newer("1.9.9", "2.0.0"))
+        self.assertTrue(updater.is_prerelease("2.0.0-beta.1"))
+        self.assertTrue(updater.is_prerelease("2.0.0-rc1"))
+        self.assertFalse(updater.is_prerelease("2.0.0"))
+
+    def test_select_release_channels(self) -> None:
+        releases = [
+            _release_json("v2.0.0", "u1", prerelease=True),
+            _release_json("v1.5.0", "u2"),
+            _release_json("v1.9.0", "u3", draft=True),
+            _release_json("v1.4.0", "u4"),
+        ]
+        stable = updater.select_release(releases, "stable")
+        self.assertEqual(stable["tag_name"], "v1.5.0")
+        beta = updater.select_release(releases, "beta")
+        self.assertEqual(beta["tag_name"], "v2.0.0")
+        self.assertIsNone(updater.select_release([], "stable"))
+
+    def test_semver_comparison_not_lexicographic(self) -> None:
+        releases = [_release_json("v2.9.0", "u"), _release_json("v2.10.0", "u2")]
+        self.assertEqual(updater.select_release(releases)["tag_name"], "v2.10.0")
+
+    def test_check_for_update_reports_newer(self) -> None:
+        root = _make_home({"VERSION": "1.0.0\n"})
+        try:
+            def fetch(url: str):
+                self.assertIn("/repos/acme/babysitter/releases", url)
+                return [_release_json("v2.0.0", "https://example/asset.zip")]
+
+            res = updater.check_for_update(root=root, repo="acme/babysitter", fetch_json=fetch)
+            self.assertTrue(res["available"])
+            self.assertEqual(res["current_version"], "1.0.0")
+            self.assertEqual(res["latest_version"], "2.0.0")
+            self.assertEqual(res["release"]["version"], "2.0.0")
+            self.assertIsNone(res["error"])
+        finally:
+            _cleanup_home(root)
+
+    def test_check_up_to_date_and_error_graceful(self) -> None:
+        root = _make_home({"VERSION": "2.0.0\n"})
+        try:
+            res = updater.check_for_update(root=root, fetch_json=lambda url: [_release_json("v2.0.0", "u")])
+            self.assertFalse(res["available"])
+            self.assertEqual(res["latest_version"], "2.0.0")
+
+            def boom(url: str):
+                raise OSError("offline")
+
+            err = updater.check_for_update(root=root, fetch_json=boom)
+            self.assertFalse(err["available"])
+            self.assertIn("offline", err["error"])
+        finally:
+            _cleanup_home(root)
+
+    def test_apply_update_downloads_over_http_with_default_fetcher(self) -> None:
+        new_zip = _make_zip({"VERSION": "2.5.0\n", "server/daemon.py": "# http daemon\n"})
+        digest = "sha256:" + hashlib.sha256(new_zip).hexdigest()
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+
+            def do_GET(self):  # noqa: N802
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(new_zip)))
+                self.end_headers()
+                self.wfile.write(new_zip)
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        root = self._old_root()
+        try:
+            release = _release_json("v2.5.0", f"http://127.0.0.1:{port}/asset.zip", digest=digest)
+            res = updater.apply_update(
+                root=root, fetch_json=lambda u: [release], restart_daemon=False,
+            )
+            self.assertTrue(res["updated"], res)
+            self.assertEqual(updater.current_version(root), "2.5.0")
+            self.assertIn("http daemon", (root / "server/daemon.py").read_text(encoding="utf-8"))
+        finally:
+            server.shutdown()
+            server.server_close()
+            _cleanup_home(root)
+
+    def _old_root(self, version: str = "1.0.0") -> Path:
+        root = _make_home({
+            "VERSION": version + "\n",
+            "server/daemon.py": "# old daemon\n",
+            "server/keep_me_not.txt": "old extra\n",
+            "README.md": "old readme\n",
+            "state/sessions.json": '{"ses_1": {"status": "completed"}}',
+            "state/config.json": '{"max_concurrent": 4}',
+            ".git/HEAD": "ref: refs/heads/main\n",
+        })
+        return root
+
+    def test_apply_update_zip_atomic_preserves_state(self) -> None:
+        root = self._old_root()
+        try:
+            new_zip = _make_zip({
+                "VERSION": "2.0.0\n",
+                "server/daemon.py": "# new daemon\n",
+                "README.md": "new readme\n",
+            })
+            digest = "sha256:" + hashlib.sha256(new_zip).hexdigest()
+            release = _release_json("v2.0.0", "https://example/asset.zip", digest=digest)
+            res = updater.apply_update(
+                root=root,
+                repo="acme/babysitter",
+                fetch_json=lambda url: [release],
+                fetch_bytes=lambda url: new_zip,
+                restart_daemon=False,
+            )
+            self.assertTrue(res["updated"], res)
+            self.assertEqual(res["previous_version"], "1.0.0")
+            self.assertEqual(res["current_version"], "2.0.0")
+            self.assertEqual(updater.current_version(root), "2.0.0")
+            self.assertIn("new daemon", (root / "server/daemon.py").read_text(encoding="utf-8"))
+            self.assertIn("new readme", (root / "README.md").read_text(encoding="utf-8"))
+            self.assertFalse((root / "server/keep_me_not.txt").exists())
+            # Preserved runtime state and git metadata.
+            self.assertIn("ses_1", (root / "state/sessions.json").read_text(encoding="utf-8"))
+            self.assertIn("max_concurrent", (root / "state/config.json").read_text(encoding="utf-8"))
+            self.assertTrue((root / ".git/HEAD").is_file())
+        finally:
+            _cleanup_home(root)
+
+    def test_apply_update_overlay_fallback_when_directory_locked(self) -> None:
+        root = self._old_root()
+        try:
+            new_zip = _make_zip({
+                "VERSION": "2.0.0\n",
+                "server/daemon.py": "# overlay daemon\n",
+                "sidecars/board/main.mjs": "// new board\n",
+            })
+            release = _release_json("v2.0.0", "https://example/asset.zip")
+            with mock.patch("updater._swap_tree_atomic", side_effect=PermissionError("locked dir")):
+                res = updater.apply_update(
+                    root=root, fetch_json=lambda u: [release], fetch_bytes=lambda u: new_zip,
+                    restart_daemon=False,
+                )
+            self.assertTrue(res["updated"], res)
+            self.assertEqual(updater.current_version(root), "2.0.0")
+            self.assertIn("overlay daemon", (root / "server/daemon.py").read_text(encoding="utf-8"))
+            self.assertIn("new board", (root / "sidecars/board/main.mjs").read_text(encoding="utf-8"))
+            self.assertFalse((root / "server/keep_me_not.txt").exists())
+            self.assertIn("ses_1", (root / "state/sessions.json").read_text(encoding="utf-8"))
+            self.assertTrue((root / ".git/HEAD").is_file())
+        finally:
+            _cleanup_home(root)
+
+    def test_apply_update_tarball(self) -> None:
+        root = self._old_root()
+        try:
+            tar_bytes = _make_tar({"VERSION": "2.1.0\n", "server/daemon.py": "# tar daemon\n"})
+            release = _release_json("v2.1.0", None)
+            release["zipball_url"] = None
+            release["tarball_url"] = "https://example/asset.tar.gz"
+            release["assets"] = [{"name": "agent-babysitter-2.1.0.tar.gz", "browser_download_url": "https://example/asset.tar.gz", "digest": None}]
+            res = updater.apply_update(
+                root=root, fetch_json=lambda u: [release], fetch_bytes=lambda u: tar_bytes, restart_daemon=False,
+            )
+            self.assertTrue(res["updated"], res)
+            self.assertEqual(updater.current_version(root), "2.1.0")
+            self.assertIn("tar daemon", (root / "server/daemon.py").read_text(encoding="utf-8"))
+        finally:
+            _cleanup_home(root)
+
+    def test_checksum_mismatch_leaves_install_intact(self) -> None:
+        root = self._old_root()
+        try:
+            new_zip = _make_zip({"VERSION": "2.0.0\n", "server/daemon.py": "# new\n"})
+            release = _release_json("v2.0.0", "https://example/asset.zip", digest="sha256:" + "0" * 64)
+            res = updater.apply_update(
+                root=root, fetch_json=lambda u: [release], fetch_bytes=lambda u: new_zip, restart_daemon=False,
+            )
+            self.assertFalse(res["updated"])
+            self.assertIn("Checksum mismatch", res["error"])
+            self.assertEqual(updater.current_version(root), "1.0.0")
+            self.assertIn("old daemon", (root / "server/daemon.py").read_text(encoding="utf-8"))
+            self.assertTrue((root / "server/keep_me_not.txt").exists())
+        finally:
+            _cleanup_home(root)
+
+    def test_invalid_archive_and_zip_slip_rejected(self) -> None:
+        root = self._old_root()
+        try:
+            bad = _make_zip({"VERSION": "2.0.0\n"})  # missing server/daemon.py
+            release = _release_json("v2.0.0", "https://example/asset.zip")
+            res = updater.apply_update(
+                root=root, fetch_json=lambda u: [release], fetch_bytes=lambda u: bad, restart_daemon=False,
+            )
+            self.assertFalse(res["updated"])
+            self.assertIn("refusing to install", res["error"])
+            self.assertEqual(updater.current_version(root), "1.0.0")
+
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as zf:
+                zf.writestr("../../evil.txt", "boom")
+                zf.writestr("VERSION", "2.0.0\n")
+                zf.writestr("server/daemon.py", "# x\n")
+            slip = updater.apply_update(
+                root=root, fetch_json=lambda u: [release], fetch_bytes=lambda u: buf.getvalue(), restart_daemon=False,
+            )
+            self.assertFalse(slip["updated"])
+            self.assertIn("Unsafe path", slip["error"])
+            self.assertEqual(updater.current_version(root), "1.0.0")
+            self.assertFalse((root.parent / "evil.txt").exists())
+        finally:
+            _cleanup_home(root)
+
+    def test_no_downgrade_unless_forced(self) -> None:
+        root = self._old_root("3.0.0")
+        try:
+            new_zip = _make_zip({"VERSION": "2.0.0\n", "server/daemon.py": "# old-ish\n"})
+            release = _release_json("v2.0.0", "https://example/asset.zip")
+            res = updater.apply_update(
+                root=root, fetch_json=lambda u: [release], fetch_bytes=lambda u: new_zip, restart_daemon=False,
+            )
+            self.assertFalse(res["updated"])
+            self.assertEqual(updater.current_version(root), "3.0.0")
+
+            forced = updater.apply_update(
+                root=root, target_version="2.0.0", force=True,
+                fetch_json=lambda u: [release], fetch_bytes=lambda u: new_zip, restart_daemon=False,
+            )
+            self.assertTrue(forced["updated"], forced)
+            self.assertEqual(updater.current_version(root), "2.0.0")
+        finally:
+            _cleanup_home(root)
+
+    def test_force_reinstall_same_version(self) -> None:
+        root = self._old_root("2.0.0")
+        try:
+            new_zip = _make_zip({"VERSION": "2.0.0\n", "server/daemon.py": "# reinstalled\n"})
+            release = _release_json("v2.0.0", "https://example/asset.zip")
+            res = updater.apply_update(
+                root=root, fetch_json=lambda u: [release], fetch_bytes=lambda u: new_zip,
+                force=True, restart_daemon=False,
+            )
+            self.assertTrue(res["updated"], res)
+            self.assertIn("reinstalled", (root / "server/daemon.py").read_text(encoding="utf-8"))
+        finally:
+            _cleanup_home(root)
+
+    def test_status_reads_cache_and_stop_daemon_absent(self) -> None:
+        root = _make_home({"VERSION": "2.0.0\n", "state/update_status.json": json.dumps({
+            "current_version": "2.0.0", "latest_version": "2.2.0", "available": True,
+        })})
+        try:
+            st = updater.status(root=root)
+            self.assertEqual(st["current_version"], "2.0.0")
+            self.assertIn("update available", st["summary"])
+            self.assertFalse(updater.stop_daemon(root / "state"))
+        finally:
+            _cleanup_home(root)
+
+
+class ManagerV2Tests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state = Path(self.tmp.name)
+        self.work = self.state / "work"
+        self.work.mkdir()
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    async def _wait_status(self, m: SessionManager, sid: str, wanted: tuple[str, ...], timeout: float = 5.0) -> dict:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            sess = m.sessions.get(sid, {})
+            if sess.get("status") in wanted:
+                return sess
+            await asyncio.sleep(0.02)
+        raise AssertionError(f"session {sid} never reached {wanted}: {m.sessions.get(sid)}")
+
+    def test_spawn_is_non_blocking_with_bounded_pool(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            await m.update_config(max_concurrent=2)
+            t0 = time.monotonic()
+            res = await m.spawn([
+                {"provider": "mock", "prompt": f"job-{i}", "cwd": str(self.work)} for i in range(6)
+            ])
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 0.8, f"spawn blocked for {elapsed:.2f}s")
+            self.assertTrue(res["non_blocking"])
+            self.assertIn("Non-blocking", res["summary"])
+            self.assertEqual(len(res["sessions"]), 6)
+            self.assertTrue(all(s["status"] in ("queued", "running") for s in res["sessions"]))
+            for s in res["sessions"]:
+                await self._wait_status(m, s["id"], ("completed",))
+            await m.shutdown()
+
+        asyncio.run(main())
+
+    def test_inbox_lists_then_ack_clears(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            spawned = await m.spawn([{"provider": "mock", "prompt": "hello", "cwd": str(self.work)}])
+            sid = spawned["sessions"][0]["id"]
+            await self._wait_status(m, sid, ("completed",))
+
+            inbox = m.inbox()
+            self.assertEqual(inbox["count"], 1)
+            self.assertEqual(inbox["events"][0]["id"], sid)
+            self.assertEqual(inbox["events"][0]["status"], "completed")
+            self.assertIn("summary_line", inbox["events"][0])
+
+            acked = m.inbox(ack=True)
+            self.assertTrue(acked["acknowledged"])
+            self.assertEqual(m.inbox()["count"], 0)
+            # Persisted ack.
+            m2 = SessionManager(state_dir=self.state)
+            self.assertEqual(m2.inbox()["count"], 0)
+            await m.shutdown()
+
+        asyncio.run(main())
+
+    def test_inbox_includes_failed_and_approval_needed(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            bad = await m.spawn([{"provider": "mock", "prompt": "x", "cwd": str(self.state / "missing-dir")}])
+            bad_id = bad["sessions"][0]["id"]
+            await self._wait_status(m, bad_id, ("failed",))
+            risky = await m.spawn([{"provider": "mock", "prompt": "run rm -rf build", "cwd": str(self.work)}])
+            risky_row = risky["sessions"][0]
+            self.assertEqual(risky_row["status"], "waiting_approval")
+
+            inbox = m.inbox()
+            statuses = {e["id"]: e["status"] for e in inbox["events"]}
+            self.assertEqual(statuses.get(bad_id), "failed")
+            self.assertEqual(statuses.get(risky_row["id"]), "waiting_approval")
+            event = next(e for e in inbox["events"] if e["id"] == risky_row["id"])
+            self.assertEqual(event["pending_approval_id"], risky_row["pending_approval_id"])
+            await m.shutdown()
+
+        asyncio.run(main())
+
+    def test_tier_routing_rules_in_manager(self) -> None:
+        async def main() -> None:
+            old = dict(os.environ)
+            try:
+                os.environ["ANTHROPIC_BASE_URL"] = "https://api.deepseek.com/anthropic"
+                os.environ.pop("ANTHROPIC_MODEL", None)
+                m = SessionManager(state_dir=self.state)
+                decision = m._resolve_model_for("claude", tier="cheap")
+                self.assertEqual(decision["model"], "deepseek-flash")
+                self.assertEqual(decision["backend"], "deepseek")
+                explicit = m._resolve_model_for("claude", explicit_model="custom-x", tier="cheap")
+                self.assertEqual(explicit["model"], "custom-x")
+
+                # frontier should refuse worker delegation by default, before any session is created
+                before = len(m.sessions)
+                with self.assertRaises(ValueError) as ctx:
+                    await m.spawn([{"provider": "claude", "prompt": "hard task", "cwd": str(self.work), "tier": "frontier"}])
+                self.assertIn("frontier", str(ctx.exception).lower())
+                self.assertEqual(len(m.sessions), before)
+
+                await m.update_config(model_policy={"frontier_delegate": True})
+                decision = m._resolve_model_for("claude", tier="frontier")
+                self.assertEqual(decision["model"], "m4")
+                self.assertEqual(decision["owner"], "worker")
+                await m.shutdown()
+            finally:
+                os.environ.clear()
+                os.environ.update(old)
+
+        asyncio.run(main())
+
+    def test_invalid_provider_lists_all_agents(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            with self.assertRaises(ValueError) as ctx:
+                await m.spawn([{"provider": "nope", "prompt": "x", "cwd": str(self.work)}])
+            text = str(ctx.exception)
+            for name in ("claude", "kimi", "cursor", "copilot", "hermes", "openclaw"):
+                self.assertIn(name, text)
+            await m.shutdown()
+
+        asyncio.run(main())
+
+    def test_webhook_notification_fires(self) -> None:
+        received: list[dict] = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+
+            def do_POST(self):  # noqa: N802
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length)
+                try:
+                    received.append(json.loads(body.decode("utf-8")))
+                except Exception:
+                    pass
+                self.send_response(200)
+                self.end_headers()
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            await m.update_config(notify_webhook_url=f"http://127.0.0.1:{port}/hook")
+            spawned = await m.spawn([{
+                "provider": "mock", "prompt": "notify me", "cwd": str(self.work), "model": "mock-x",
+            }])
+            sid = spawned["sessions"][0]["id"]
+            await self._wait_status(m, sid, ("completed",))
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and not received:
+                await asyncio.sleep(0.05)
+            self.assertTrue(received, "webhook was never called")
+            payload = received[0]
+            self.assertEqual(payload["id"], sid)
+            self.assertEqual(payload["status"], "completed")
+            self.assertEqual(payload["model"], "mock-x")
+            self.assertIn("mock[mock-x]", payload["last_message"])
+            await m.shutdown()
+
+        try:
+            asyncio.run(main())
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_max_turns_guardrail(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            await m.update_config(max_turns=1)
+            spawned = await m.spawn([{"provider": "mock", "prompt": "turn1", "cwd": str(self.work)}])
+            sid = spawned["sessions"][0]["id"]
+            await self._wait_status(m, sid, ("completed",))
+            with self.assertRaises(RuntimeError) as ctx:
+                await m.send(prompt="turn2", session_id=sid)
+            self.assertIn("max_turns=1", str(ctx.exception))
+            await m.update_config(max_turns=2)
+            sent = await m.send(prompt="turn2", session_id=sid)
+            self.assertEqual(sent["session"]["id"], sid)
+            await self._wait_status(m, sid, ("completed",))
+            self.assertEqual(m.sessions[sid]["turns"], 2)
+            with self.assertRaises(ValueError):
+                await m.update_config(max_turns=-1)
+            await m.shutdown()
+
+        asyncio.run(main())
+
+    def test_stress_120_task_bounded_pool(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            await m.update_config(max_concurrent=8)
+            t0 = time.monotonic()
+            res = await m.spawn([
+                {"provider": "mock", "prompt": f"bulk-{i}", "cwd": str(self.work), "model": "mock-fast"}
+                for i in range(120)
+            ])
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 1.5, f"spawn of 120 blocked for {elapsed:.2f}s")
+            self.assertEqual(res["spawned"], 120)
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                counts = m.status(limit=200)["counts"]
+                if counts.get("completed", 0) == 120:
+                    break
+                await asyncio.sleep(0.03)
+            counts = m.status(limit=200)["counts"]
+            self.assertEqual(counts.get("completed"), 120, counts)
+            inbox = m.inbox(limit=200)
+            self.assertEqual(inbox["count"], 120)
+            await m.shutdown()
+
+        asyncio.run(main())
+
+    def test_stop_all_cancels_running_and_queued(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            await m.update_config(max_concurrent=1)
+            res = await m.spawn([
+                {"provider": "mock", "prompt": f"job-{i}", "cwd": str(self.work)} for i in range(5)
+            ])
+            await asyncio.sleep(0.01)
+            stopped = await m.stop(stop_all=True)
+            self.assertEqual(len(stopped["stopped"]), 5)
+            await asyncio.sleep(0.15)
+            statuses = {s["status"] for s in m.status(limit=10)["sessions"]}
+            self.assertEqual(statuses, {"stopped"})
+            await m.shutdown()
+
+        asyncio.run(main())
+
+    def test_director_ownership_scope_and_defaults(self) -> None:
+        work2 = self.state / "work2"
+        work2.mkdir()
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            await m.update_config(director_defaults={
+                "claude": {"tier": "standard", "cwd": str(work2)},
+            })
+            c = await m.spawn([{"provider": "mock", "prompt": "c1"}], director="claude")
+            d = await m.spawn([{"provider": "mock", "prompt": "d1", "cwd": str(self.work)}], director="codex")
+            cid = c["sessions"][0]["id"]
+            did = d["sessions"][0]["id"]
+            self.assertEqual(c["sessions"][0]["director"], "claude")
+            self.assertEqual(d["sessions"][0]["director"], "codex")
+            # Director defaults applied when the task did not specify them.
+            self.assertEqual(c["sessions"][0]["cwd"], str(work2))
+            self.assertEqual(c["sessions"][0]["tier"], "standard")
+            self.assertEqual(d["sessions"][0]["tier"], "cheap")
+            for sid in (cid, did):
+                await self._wait_status(m, sid, ("completed",))
+
+            mine_c = m.status(director="claude")
+            self.assertEqual({s["id"] for s in mine_c["sessions"]}, {cid})
+            self.assertEqual(mine_c["total"], 1)
+            mine_d = m.status(director="codex")
+            self.assertEqual({s["id"] for s in mine_d["sessions"]}, {did})
+            every = m.status(director="claude", scope="all")
+            self.assertEqual({s["id"] for s in every["sessions"]}, {cid, did})
+            # Cross-director operations are denied unless scope='all'.
+            with self.assertRaises(KeyError):
+                m.status(session_id=did, director="claude")
+            self.assertEqual(m.status(session_id=did, director="claude", scope="all")["session"]["id"], did)
+            with self.assertRaises(KeyError):
+                m.logs(session_id=did, director="claude")
+            with self.assertRaises(KeyError):
+                await m.send(prompt="x", session_id=did, director="claude")
+
+            # Inbox scoping: ack by claude only clears claude's event.
+            in_c = m.inbox(director="claude")
+            self.assertEqual([e["id"] for e in in_c["events"]], [cid])
+            m.inbox(ack=True, director="claude")
+            self.assertEqual(m.inbox(director="claude")["count"], 0)
+            self.assertEqual(m.inbox(director="codex")["count"], 1)
+            self.assertEqual(m.inbox(director="claude", scope="all")["count"], 1)
+            await m.shutdown()
+
+        asyncio.run(main())
+
+    def test_director_scoped_approvals_and_stop(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            c = await m.spawn([{"provider": "mock", "prompt": "run rm -rf build", "cwd": str(self.work)}], director="claude")
+            d = await m.spawn([{"provider": "mock", "prompt": "run rm -rf build", "cwd": str(self.work)}], director="codex")
+            cid, did = c["sessions"][0]["id"], d["sessions"][0]["id"]
+            c_apr = c["sessions"][0]["pending_approval_id"]
+            d_apr = d["sessions"][0]["pending_approval_id"]
+            self.assertEqual([a["approval_id"] for a in m.list_approvals(director="claude")["approvals"]], [c_apr])
+            self.assertEqual([a["approval_id"] for a in m.list_approvals(director="codex")["approvals"]], [d_apr])
+            self.assertEqual(len(m.list_approvals(director="claude", scope="all")["approvals"]), 2)
+            with self.assertRaises(KeyError):
+                await m.decide_approval(d_apr, "deny", director="claude")
+            # stop all is scoped: only claude's session stops.
+            stopped = await m.stop(stop_all=True, director="claude")
+            self.assertEqual(stopped["stopped"], [cid])
+            self.assertEqual(m.sessions[did]["status"], "waiting_approval")
+            # scope='all' can stop the other director's session.
+            await m.stop(session_id=did, director="claude", scope="all")
+            self.assertEqual(m.sessions[did]["status"], "stopped")
+            await m.shutdown()
+
+        asyncio.run(main())
+
+    def test_director_slot_limit_enforced(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            await m.update_config(director_defaults={"claude": {"max_concurrent": 1}})
+            orig = m._execute_mock_turn
+            async def slow(session_id, prompt):
+                await asyncio.sleep(0.12)
+                await orig(session_id, prompt)
+            m._execute_mock_turn = slow  # type: ignore[method-assign]
+            c = await m.spawn([
+                {"provider": "mock", "prompt": f"c{i}", "cwd": str(self.work)} for i in range(3)
+            ], director="claude")
+            d = await m.spawn([
+                {"provider": "mock", "prompt": f"d{i}", "cwd": str(self.work)} for i in range(2)
+            ], director="codex")
+            await asyncio.sleep(0.05)
+            self.assertLessEqual(m._active_by_director.get("claude", 0), 1)
+            self.assertGreaterEqual(m._active_by_director.get("codex", 0), 1)
+            deadline = time.monotonic() + 5
+            sids = [x["id"] for x in c["sessions"] + d["sessions"]]
+            while time.monotonic() < deadline:
+                if all(m.sessions[sid]["status"] == "completed" for sid in sids):
+                    break
+                await asyncio.sleep(0.03)
+            self.assertTrue(all(m.sessions[sid]["status"] == "completed" for sid in sids))
+            self.assertEqual(m._active_by_director, {})
+            await m.shutdown()
+
+        asyncio.run(main())
+
+    def test_config_custom_provider_and_policy_persist(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            res = await m.update_config(
+                model_policy={"frontier_delegate": True, "minimax_model": "mm-flash"},
+                update_repo="acme/babysitter", update_channel="beta", update_auto_check=True,
+                custom_providers=[{
+                    "name": "mycli", "command": "mycli", "modes": {"default": [], "auto": ["--yes"]},
+                }],
+                default_modes={"claude": "plan"},
+            )
+            self.assertEqual(res["model_policy"]["minimax_model"], "mm-flash")
+            self.assertTrue(providers.is_supported("mycli"))
+            catalog = json.loads((self.state / "providers.json").read_text(encoding="utf-8"))
+            self.assertIn("mycli", {p["name"] for p in catalog["providers"]})
+            saved = json.loads((self.state / "config.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["default_modes"]["claude"], "plan")
+            self.assertEqual(saved["update_repo"], "acme/babysitter")
+            self.assertEqual(saved["update_channel"], "beta")
+            self.assertTrue(saved["update_auto_check"])
+            await m.shutdown()
+            # Reload new manager: custom provider + policy loaded from config.
+            providers.clear_custom_providers()
+            m2 = SessionManager(state_dir=self.state)
+            self.assertTrue(providers.is_supported("mycli"))
+            self.assertEqual(m2._default_mode("claude"), "plan")
+            await m2.shutdown()
+
+        asyncio.run(main())
+
+
+class McpV2Tests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state = Path(self.tmp.name)
+        self.work = self.state / "work"
+        self.work.mkdir()
+        self.client = McpStdioClient(self.state)
+        self.client.request(
+            "initialize",
+            {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}},
+        )
+
+    def tearDown(self) -> None:
+        self.client.close()
+        _stop_daemon(self.state)
+        self.tmp.cleanup()
+
+    def _spawn_mock(self, **extra) -> dict:
+        spec = {"provider": "mock", "prompt": "hello", "cwd": str(self.work)}
+        spec.update(extra)
+        return self.client.call_tool("babysitter_spawn", spec)["sessions"][0]
+
+    def test_new_tools_and_schemas_exposed(self) -> None:
+        tools = {t["name"]: t for t in self.client.request("tools/list")["result"]["tools"]}
+        for name in ("babysitter_inbox", "babysitter_providers", "babysitter_model", "babysitter_update"):
+            self.assertIn(name, tools)
+        spawn = tools["babysitter_spawn"]
+        self.assertIn("tier", spawn["inputSchema"]["properties"])
+        self.assertIn("kimi", spawn["inputSchema"]["properties"]["provider"]["enum"])
+        self.assertIn("cursor", spawn["inputSchema"]["properties"]["provider"]["enum"])
+        self.assertIn("tier", tools["babysitter_send"]["inputSchema"]["properties"])
+        self.assertIn("model_policy", tools["babysitter_config"]["inputSchema"]["properties"])
+        self.assertIn("director_defaults", tools["babysitter_config"]["inputSchema"]["properties"])
+        self.assertIn("scope", tools["babysitter_status"]["inputSchema"]["properties"])
+        self.assertIn("scope", tools["babysitter_inbox"]["inputSchema"]["properties"])
+        self.assertIn("Fire-and-forget", spawn["description"])
+        self.assertIn("Do NOT call", tools["babysitter_wait"]["description"])
+
+    def test_providers_tool_lists_all(self) -> None:
+        res = self.client.call_tool("babysitter_providers", {"probe": False})
+        names = {p["provider"] for p in res["providers"]}
+        self.assertGreaterEqual(len(names), 25)
+        for expected in ("claude", "codex", "opencode", "kimi", "minimax", "pi", "omp", "hermes", "openclaw", "copilot", "cursor", "agy", "gemini", "qwen", "qoder", "codebuddy", "kilo", "grok", "mimo"):
+            self.assertIn(expected, names)
+        self.assertNotIn("chatgpt", names)
+        self.assertIn("supported", res["summary"])
+        row = next(p for p in res["providers"] if p["provider"] == "minimax")
+        self.assertEqual(row["models"]["tiers"]["cheap"], "m3.1-flash")
+        self.assertIn("m3.1-flash", row["models"]["known"])
+        row = next(p for p in res["providers"] if p["provider"] == "claude")
+        self.assertIn("models", row)
+        self.assertIn("known", row["models"])
+        one = self.client.call_tool("babysitter_providers", {"provider": "cursor", "probe": False})
+        self.assertEqual(one["provider"]["provider"], "cursor")
+        self.assertIn("Cursor", one["provider"]["display_name"])
+        self.assertIn("plan", one["provider"]["modes"])
+        self.assertIn("auto", one["provider"]["modes"])
+
+    def test_model_tool_actions(self) -> None:
+        policy = self.client.call_tool("babysitter_model", {"action": "policy"})
+        self.assertEqual(policy["policy"]["deepseek_model"], "deepseek-flash")
+        self.assertEqual(policy["policy"]["minimax_model"], "m3.1-flash")
+        detected = self.client.call_tool("babysitter_model", {"action": "detect", "provider": "claude"})
+        self.assertIn("backend", detected["detected"])
+        resolved = self.client.call_tool("babysitter_model", {"action": "resolve", "provider": "minimax", "tier": "cheap"})
+        self.assertEqual(resolved["decision"]["model"], "m3.1-flash")
+        frontier = self.client.call_tool("babysitter_model", {"action": "resolve", "provider": "claude", "tier": "frontier"})
+        self.assertEqual(frontier["decision"]["owner"], "director")
+        explicit = self.client.call_tool("babysitter_model", {"action": "resolve", "provider": "claude", "model": "x-model"})
+        self.assertEqual(explicit["decision"]["model"], "x-model")
+        err = self.client.call_tool_error("babysitter_model", {"action": "bogus"})
+        self.assertIn("action must be", err)
+
+    def test_spawn_inbox_ack_cycle_via_mcp(self) -> None:
+        res = self.client.call_tool("babysitter_spawn", {"provider": "mock", "prompt": "bg", "cwd": str(self.work)})
+        self.assertTrue(res["non_blocking"])
+        sid = res["sessions"][0]["id"]
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            st = self.client.call_tool("babysitter_status", {"session_id": sid})["session"]
+            if st["status"] == "completed":
+                break
+            time.sleep(0.03)
+        self.assertEqual(st["status"], "completed")
+        inbox = self.client.call_tool("babysitter_inbox")
+        self.assertEqual(inbox["count"], 1)
+        self.assertEqual(inbox["events"][0]["id"], sid)
+        acked = self.client.call_tool("babysitter_inbox", {"ack": True})
+        self.assertTrue(acked["acknowledged"])
+        self.assertEqual(self.client.call_tool("babysitter_inbox")["count"], 0)
+
+    def test_update_status_via_mcp(self) -> None:
+        res = self.client.call_tool("babysitter_update", {"action": "status"})
+        self.assertIn("agent-babysitter", res["summary"])
+        self.assertEqual(res["status"]["current_version"], updater.current_version())
+
+    def test_user_path_update_status_and_config_validation(self) -> None:
+        self.client.call_tool("babysitter_status")  # starts the daemon
+        status, body = _daemon_post(self.state, "/user/update", {"action": "status"})
+        self.assertEqual(status, 200)
+        self.assertTrue(body["ok"])
+        self.assertIn("agent-babysitter", body["data"]["summary"])
+        err = self.client.call_tool_error("babysitter_config", {"update_channel": "nightly"})
+        self.assertIn("stable", err)
+        cfg = self.client.call_tool("babysitter_config", {"update_channel": "beta", "update_repo": "x/y"})
+        self.assertEqual(cfg["update_channel"], "beta")
+        self.assertEqual(cfg["update_repo"], "x/y")
+
+    def test_config_policy_roundtrip_via_mcp(self) -> None:
+        cfg = self.client.call_tool("babysitter_config", {"model_policy": {"default_tier": "standard"}})
+        self.assertEqual(cfg["model_policy"]["default_tier"], "standard")
+        policy = self.client.call_tool("babysitter_model", {"action": "policy"})
+        self.assertEqual(policy["policy"]["default_tier"], "standard")
+
+
+class TwoDirectorMcpTests(unittest.TestCase):
+    """Claude Code and Codex as independent co-directors on one shared daemon."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state = Path(self.tmp.name)
+        self.work = self.state / "work"
+        self.work.mkdir()
+        self.claude = McpStdioClient(self.state, director="claude")
+        self.codex = McpStdioClient(self.state, director="codex")
+        for client in (self.claude, self.codex):
+            client.request(
+                "initialize",
+                {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}},
+            )
+
+    def tearDown(self) -> None:
+        for client in (getattr(self, "claude", None), getattr(self, "codex", None)):
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+        _stop_daemon(self.state)
+        self.tmp.cleanup()
+
+    def _spawn(self, client: McpStdioClient, prompt: str) -> dict:
+        res = client.call_tool("babysitter_spawn", {
+            "provider": "mock", "prompt": prompt, "cwd": str(self.work), "model": "mock-fast",
+        })
+        return res["sessions"][0]
+
+    def _wait_done(self, client: McpStdioClient, sid: str) -> None:
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            st = client.call_tool("babysitter_status", {"session_id": sid})["session"]
+            if st["status"] == "completed":
+                return
+            time.sleep(0.03)
+        raise AssertionError(f"{sid} did not complete")
+
+    def test_two_directors_isolated_with_scope_all(self) -> None:
+        c = self._spawn(self.claude, "claude work")
+        self.assertEqual(c["director"], "claude")
+        d = self._spawn(self.codex, "codex work")
+        self.assertEqual(d["director"], "codex")
+        self._wait_done(self.claude, c["id"])
+        self._wait_done(self.codex, d["id"])
+
+        c_status = self.claude.call_tool("babysitter_status")
+        self.assertEqual([s["id"] for s in c_status["sessions"]], [c["id"]])
+        self.assertEqual(c_status["total"], 1)
+        d_status = self.codex.call_tool("babysitter_status")
+        self.assertEqual([s["id"] for s in d_status["sessions"]], [d["id"]])
+        every = self.claude.call_tool("babysitter_status", {"scope": "all"})
+        self.assertEqual({s["id"] for s in every["sessions"]}, {c["id"], d["id"]})
+
+        # Cross-director access denied by default, allowed with scope='all'.
+        err = self.claude.call_tool_error("babysitter_status", {"session_id": d["id"]})
+        self.assertIn("Unknown session_id", err)
+        seen = self.claude.call_tool("babysitter_status", {"session_id": d["id"], "scope": "all"})
+        self.assertEqual(seen["session"]["id"], d["id"])
+        err = self.claude.call_tool_error("babysitter_logs", {"session_id": d["id"]})
+        self.assertIn("Unknown session_id", err)
+
+        # Inbox is per-director; ack clears only own.
+        self.assertEqual([e["id"] for e in self.claude.call_tool("babysitter_inbox")["events"]], [c["id"]])
+        self.assertEqual([e["id"] for e in self.codex.call_tool("babysitter_inbox")["events"]], [d["id"]])
+        self.claude.call_tool("babysitter_inbox", {"ack": True})
+        self.assertEqual(self.claude.call_tool("babysitter_inbox")["count"], 0)
+        self.assertEqual(self.codex.call_tool("babysitter_inbox")["count"], 1)
+
+        # Per-director config defaults flow through MCP.
+        cfg = self.claude.call_tool("babysitter_config", {
+            "director_defaults": {"claude": {"tier": "standard"}},
+        })
+        self.assertEqual(cfg["director_defaults"]["claude"]["tier"], "standard")
+        c2 = self._spawn(self.claude, "second claude job")
+        self.assertEqual(c2["tier"], "standard")
+        self.assertEqual(c2["director"], "claude")
+        self._wait_done(self.claude, c2["id"])
+
+
+class InstallerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.home = Path(tempfile.mkdtemp(prefix="baby-install-"))
+        self.python = sys.executable
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.home, ignore_errors=True)
+
+    def _run(self, args: list[str]) -> int:
+        import contextlib
+        with contextlib.redirect_stdout(io.StringIO()):
+            return installer_agents.main(args)
+
+    def test_install_all_writes_expected_configs(self) -> None:
+        # Pre-seed existing configs to verify merging preserves unrelated settings.
+        gem = self.home / ".gemini" / "settings.json"
+        gem.parent.mkdir(parents=True, exist_ok=True)
+        gem.write_text(json.dumps({"theme": "dark", "mcpServers": {"other": {"command": "x"}}}), encoding="utf-8")
+        codex_cfg = self.home / ".codex" / "config.toml"
+        codex_cfg.parent.mkdir(parents=True, exist_ok=True)
+        codex_cfg.write_text('model = "gpt-5"\n', encoding="utf-8")
+
+        rc = self._run(["--home", str(self.home), "--all", "--python", self.python])
+        self.assertEqual(rc, 0)
+
+        master = self.home / ".agent-babysitter"
+        master_script = master / "server" / "babysitter_mcp.py"
+        self.assertTrue(master_script.is_file())
+        self.assertTrue((master / "VERSION").is_file())
+
+        # Antigravity legacy tree + config
+        ag = self.home / ".gemini/config/plugins/agent-babysitter"
+        self.assertTrue((ag / "server/babysitter_mcp.py").is_file())
+        ag_cfg = json.loads((ag / "mcp_config.json").read_text(encoding="utf-8"))
+        self.assertEqual(ag_cfg["mcpServers"]["agent-babysitter"]["command"], self.python)
+        self.assertTrue(ag_cfg["mcpServers"]["agent-babysitter"]["args"][0].endswith("babysitter_mcp.py"))
+        self.assertEqual(ag_cfg["mcpServers"]["agent-babysitter"]["env"]["BABYSITTER_DIRECTOR"], "antigravity")
+        self.assertFalse((ag / ".claude").exists())
+        ag_providers = json.loads((ag / "state" / "providers.json").read_text(encoding="utf-8"))
+        ag_names = {p["name"] for p in ag_providers["providers"]}
+        self.assertGreaterEqual(len(ag_names), 25)
+        self.assertIn("kimi", ag_names)
+        self.assertIn("agy", ag_names)
+        self.assertIn("omp", ag_names)
+        self.assertIn("codebuddy", ag_names)
+        self.assertIn("qoder", ag_names)
+        self.assertIn("kilo", ag_names)
+
+        # Claude legacy tree + ${CLAUDE_PLUGIN_ROOT} config
+        cl = self.home / ".claude/skills/agent-babysitter"
+        self.assertTrue((cl / "server/babysitter_mcp.py").is_file())
+        cl_cfg = json.loads((cl / ".mcp.json").read_text(encoding="utf-8"))
+        self.assertEqual(cl_cfg["mcpServers"]["agent-babysitter"]["args"], ["${CLAUDE_PLUGIN_ROOT}/server/babysitter_mcp.py"])
+        self.assertEqual(cl_cfg["mcpServers"]["agent-babysitter"]["env"]["BABYSITTER_DIRECTOR"], "claude")
+
+        # Codex TOML merged with existing config + skill
+        codex_text = codex_cfg.read_text(encoding="utf-8")
+        self.assertIn('model = "gpt-5"', codex_text)
+        self.assertIn("[mcp_servers.agent-babysitter]", codex_text)
+        self.assertIn('BABYSITTER_DIRECTOR = "codex"', codex_text)
+        self.assertIn(str(master_script).replace("\\", "\\\\"), codex_text)
+        self.assertTrue((self.home / ".codex/skills/agent-babysitter/SKILL.md").is_file())
+
+        # OpenCode JSON merge
+        oc = json.loads((self.home / ".config/opencode/opencode.json").read_text(encoding="utf-8"))
+        entry = oc["mcp"]["agent-babysitter"]
+        self.assertEqual(entry["type"], "local")
+        self.assertEqual(entry["command"], [self.python, str(master_script)])
+        self.assertEqual(entry["environment"]["BABYSITTER_DIRECTOR"], "opencode")
+
+        # Every JSON mcpServers agent
+        json_agents = {
+            "kimi": ".kimi/mcp.json",
+            "minimax": ".minimax/mcp.json",
+            "pi": ".pi/mcp.json",
+            "omp": ".omp/mcp.json",
+            "hermes": ".hermes/mcp.json",
+            "openclaw": ".openclaw/mcp.json",
+            "copilot": ".copilot/mcp-config.json",
+            "cursor": ".cursor/mcp.json",
+            "gemini": ".gemini/settings.json",
+            "qwen": ".qwen/settings.json",
+            "crush": ".config/crush/crush.json",
+            "amp": ".config/amp/settings.json",
+            "droid": ".droid/mcp.json",
+            "cline": ".cline/mcp.json",
+            "continue": ".continue/mcp.json",
+            "windsurf": ".codeium/windsurf/mcp_config.json",
+            "openhands": ".openhands/mcp.json",
+        }
+        for name, rel in json_agents.items():
+            path = self.home / rel
+            self.assertTrue(path.is_file(), f"{name}: missing {path}")
+            data = json.loads(path.read_text(encoding="utf-8"))
+            entry = data["mcpServers"]["agent-babysitter"]
+            self.assertEqual(entry["command"], self.python, name)
+            self.assertEqual(entry["args"], [str(master_script)], name)
+            self.assertEqual(entry["env"]["PYTHONIOENCODING"], "utf-8", name)
+            self.assertEqual(entry["env"]["BABYSITTER_DIRECTOR"], name)
+
+        # Existing gemini settings preserved
+        gem_data = json.loads(gem.read_text(encoding="utf-8"))
+        self.assertEqual(gem_data["theme"], "dark")
+        self.assertIn("other", gem_data["mcpServers"])
+        self.assertIn("agent-babysitter", gem_data["mcpServers"])
+
+        # Zed context_servers format
+        zed = json.loads((self.home / ".config/zed/settings.json").read_text(encoding="utf-8"))
+        self.assertEqual(zed["context_servers"]["agent-babysitter"]["command"]["path"], self.python)
+        self.assertEqual(zed["context_servers"]["agent-babysitter"]["command"]["args"], [str(master_script)])
+
+        # Skills copied where applicable
+        for rel in (
+            ".kimi/skills/agent-babysitter/SKILL.md",
+            ".pi/skills/agent-babysitter/SKILL.md",
+            ".omp/agent/skills/agent-babysitter/SKILL.md",
+            ".hermes/skills/agent-babysitter/SKILL.md",
+            ".openclaw/skills/agent-babysitter/SKILL.md",
+            ".copilot/skills/agent-babysitter/SKILL.md",
+            ".cursor/skills/agent-babysitter/SKILL.md",
+            ".qwen/skills/agent-babysitter/SKILL.md",
+            ".aider/skills/agent-babysitter/SKILL.md",
+            ".config/goose/skills/agent-babysitter/SKILL.md",
+        ):
+            self.assertTrue((self.home / rel).is_file(), rel)
+            text = (self.home / rel).read_text(encoding="utf-8")
+            self.assertIn("fire-and-forget", text.lower())
+
+    def test_reinstall_preserves_antigravity_state(self) -> None:
+        dest = self.home / ".gemini/config/plugins/agent-babysitter"
+        (dest / "state/logs").mkdir(parents=True)
+        (dest / "state/sessions.json").write_text('{"ses_keep": {"status": "completed"}}', encoding="utf-8")
+        (dest / "state/logs/ses_keep.jsonl").write_text('{"kind":"assistant","text":"hi"}\n', encoding="utf-8")
+        (dest / "VERSION").write_text("1.0.0\n", encoding="utf-8")
+        self.assertEqual(self._run(["--home", str(self.home), "--agent", "antigravity", "--python", self.python]), 0)
+        self.assertEqual(updater.current_version(dest), "2.0.0")
+        self.assertIn("ses_keep", (dest / "state/sessions.json").read_text(encoding="utf-8"))
+        self.assertIn("hi", (dest / "state/logs/ses_keep.jsonl").read_text(encoding="utf-8"))
+        self.assertTrue((dest / "server/models.py").is_file())
+
+    def test_install_is_idempotent(self) -> None:
+        self.assertEqual(self._run(["--home", str(self.home), "--agent", "codex", "--agent", "claude", "--python", self.python]), 0)
+        first_mcp = (self.home / ".codex/config.toml").read_text(encoding="utf-8")
+        first_claude = (self.home / ".claude/skills/agent-babysitter/.mcp.json").read_text(encoding="utf-8")
+        self.assertEqual(self._run(["--home", str(self.home), "--agent", "codex", "--agent", "claude", "--python", self.python]), 0)
+        second_mcp = (self.home / ".codex/config.toml").read_text(encoding="utf-8")
+        self.assertEqual(first_mcp, second_mcp)
+        self.assertEqual(second_mcp.count("# agent-babysitter:start"), 1)
+        self.assertEqual(second_mcp.count("[mcp_servers.agent-babysitter]"), 1)
+        self.assertEqual(first_claude, (self.home / ".claude/skills/agent-babysitter/.mcp.json").read_text(encoding="utf-8"))
+
+    def test_install_preserves_existing_codex_toml_around_block(self) -> None:
+        path = self.home / ".codex" / "config.toml"
+        path.parent.mkdir(parents=True)
+        path.write_text('model = "gpt-5"\n\n[mcp_servers.other]\ncommand = "x"\n', encoding="utf-8")
+        self._run(["--home", str(self.home), "--agent", "codex", "--python", self.python])
+        path.write_text(path.read_text(encoding="utf-8") + '\n# trailing user config\nmodel_reasoning_effort = "high"\n', encoding="utf-8")
+        self._run(["--home", str(self.home), "--agent", "codex", "--python", self.python])
+        text = path.read_text(encoding="utf-8")
+        self.assertIn('[mcp_servers.other]', text)
+        self.assertIn("model_reasoning_effort", text)
+        self.assertEqual(text.count("# agent-babysitter:start"), 1)
+
+    def test_detection_auto_selects_installed(self) -> None:
+        # Config-dir detection
+        (self.home / ".cursor").mkdir(parents=True)
+        found = installer_agents.detect_installed(self.home)
+        self.assertIn("cursor", found)
+        # PATH binary detection
+        bin_dir = self.home / "bin"
+        bin_dir.mkdir()
+        if os.name == "nt":
+            (bin_dir / "kimi.cmd").write_text("@echo kimi\n", encoding="utf-8")
+        else:
+            f = bin_dir / "kimi"
+            f.write_text("#!/bin/sh\necho kimi\n", encoding="utf-8")
+            f.chmod(0o755)
+        old_path = os.environ.get("PATH", "")
+        os.environ["PATH"] = str(bin_dir) + os.pathsep + old_path
+        try:
+            found = installer_agents.detect_installed(self.home)
+            self.assertIn("kimi", found)
+        finally:
+            os.environ["PATH"] = old_path
+
+    def test_selection_rules(self) -> None:
+        ns = argparse.Namespace(all=False, agent=[], claude=True)
+        self.assertEqual(installer_agents.select_agents(ns, self.home), ["antigravity", "claude"])
+        ns = argparse.Namespace(all=False, agent=["oh-my-pi"], claude=False)
+        self.assertEqual(installer_agents.select_agents(ns, self.home), ["omp"])
+        ns = argparse.Namespace(all=False, agent=["chatgpt"], claude=False)
+        self.assertEqual(installer_agents.select_agents(ns, self.home), ["codex"])
+        with self.assertRaises(SystemExit):
+            installer_agents.select_agents(argparse.Namespace(all=False, agent=["nope"], claude=False), self.home)
+        # No agents detected and no flags -> antigravity fallback
+        empty = Path(tempfile.mkdtemp(prefix="baby-empty-"))
+        try:
+            old_path = os.environ.get("PATH", "")
+            os.environ["PATH"] = ""
+            try:
+                ns = argparse.Namespace(all=False, agent=[], claude=False)
+                self.assertEqual(installer_agents.select_agents(ns, empty), ["antigravity"])
+            finally:
+                os.environ["PATH"] = old_path
+        finally:
+            shutil.rmtree(empty, ignore_errors=True)
+
+    def test_dry_run_writes_nothing(self) -> None:
+        rc = self._run(["--home", str(self.home), "--all", "--dry-run", "--python", self.python])
+        self.assertEqual(rc, 0)
+        self.assertFalse((self.home / ".agent-babysitter").exists())
+        self.assertFalse((self.home / ".codex/config.toml").exists())
+        self.assertFalse((self.home / ".claude").exists())
+
+    def test_doctor_reports_ok_after_install_and_fails_empty(self) -> None:
+        empty = Path(tempfile.mkdtemp(prefix="baby-doc-"))
+        try:
+            rc = self._run(["--home", str(empty), "--agent", "codex", "--doctor", "--python", self.python])
+            self.assertEqual(rc, 1)
+        finally:
+            shutil.rmtree(empty, ignore_errors=True)
+        self._run(["--home", str(self.home), "--agent", "claude", "--agent", "codex", "--agent", "kimi", "--python", self.python])
+        rc = self._run(["--home", str(self.home), "--agent", "claude", "--agent", "codex", "--agent", "kimi", "--doctor", "--python", self.python])
+        self.assertEqual(rc, 0)
+
+    def test_verify_mcp_handshake(self) -> None:
+        ok, msg = installer_agents.verify_mcp(self.python, str(PLUGIN_DIR / "server" / "babysitter_mcp.py"))
+        self.assertTrue(ok, msg)
+        self.assertIn("16 tools", msg)
+        ok2, msg2 = installer_agents.verify_mcp(self.python, str(self.home / "missing.py"))
+        self.assertFalse(ok2)
+
+    def test_installer_scripts_are_thin_wrappers(self) -> None:
+        sh = (PLUGIN_DIR / "scripts" / "install.sh").read_text(encoding="utf-8")
+        ps = (PLUGIN_DIR / "scripts" / "install.ps1").read_text(encoding="utf-8")
+        self.assertIn("install_agents.py", sh)
+        self.assertIn("install_agents.py", ps)
+        self.assertIn("exit $LASTEXITCODE", ps)
+
+
+class BoardAssetTests(unittest.TestCase):
+    CSS = (PLUGIN_DIR / "sidecars" / "board" / "styles.css").read_text(encoding="utf-8")
+    HTML = (PLUGIN_DIR / "sidecars" / "board" / "index.html").read_text(encoding="utf-8")
+    JS = (PLUGIN_DIR / "sidecars" / "board" / "app.js").read_text(encoding="utf-8")
+    STATE_JS = (PLUGIN_DIR / "sidecars" / "board" / "state.mjs").read_text(encoding="utf-8")
+
+    @staticmethod
+    def _hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
+        h = hex_color.lstrip("#")
+        if len(h) == 3:
+            h = "".join(c * 2 for c in h)
+        return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+
+    @classmethod
+    def _contrast(cls, a: str, b: str) -> float:
+        def lum(hex_color: str) -> float:
+            r, g, bl = [c / 255 for c in cls._hex_to_rgb(hex_color)]
+            def f(c: float) -> float:
+                return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+            return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(bl)
+        la, lb = lum(a), lum(b)
+        hi, lo = max(la, lb), min(la, lb)
+        return (hi + 0.05) / (lo + 0.05)
+
+    def _theme_vars(self, selector_pattern: str) -> dict[str, str]:
+        m = re.search(selector_pattern, self.CSS, re.S)
+        self.assertIsNotNone(m, selector_pattern)
+        block = m.group(1)
+        return dict(re.findall(r"--([a-z0-9-]+):\s*(#[0-9a-fA-F]{3,6})", block))
+
+    def test_no_host_variable_leakage(self) -> None:
+        self.assertNotIn("var(--background", self.CSS)
+        self.assertNotIn("var(--foreground", self.CSS)
+        self.assertIn('html[data-theme="dark"]', self.CSS)
+        self.assertIn('html[data-theme="light"]', self.CSS)
+        # Antigravity's preload.js sets host design tokens inline on <html>
+        # (--muted, --border, --accent, --warning, --success, ...). Our tokens
+        # must be namespaced so the host cannot override them.
+        for colliding in ("muted", "border", "accent", "success", "warning", "purple",
+                          "surface", "sunken", "bg", "fg", "font", "mono"):
+            self.assertIsNone(
+                re.search(rf"(?<![\w-])--{colliding}\s*:", self.CSS),
+                f"unprefixed CSS variable --{colliding} would collide with Antigravity host tokens",
+            )
+            self.assertNotIn(f"var(--{colliding},", self.CSS)
+            self.assertNotIn(f"var(--{colliding})", self.CSS)
+        self.assertIn("--ab-muted", self.CSS)
+        # Body colors must beat the host preload's inline style on <body>.
+        body_rule = re.search(r"body\s*\{(.*?)\}", self.CSS, re.S).group(1)
+        self.assertIn("background: var(--ab-bg) !important", body_rule)
+        self.assertIn("color: var(--ab-fg) !important", body_rule)
+
+    def test_light_and_dark_theme_contrast(self) -> None:
+        light = self._theme_vars(r"html\[data-theme=\"light\"\]\s*\{(.*?)\n\}")
+        dark_block = re.search(r'html\[data-theme="dark"\]\s*\{(.*?)\n\}', self.CSS, re.S)
+        self.assertIsNotNone(dark_block)
+        dark = dict(re.findall(r"--([a-z0-9-]+):\s*(#[0-9a-fA-F]{3,6})", dark_block.group(1)))
+        for name, tokens in (("light", light), ("dark", dark)):
+            self.assertIn("ab-bg", tokens)
+            self.assertIn("ab-fg", tokens)
+            self.assertGreaterEqual(self._contrast(tokens["ab-fg"], tokens["ab-bg"]), 4.5, f"{name} fg/bg")
+            self.assertGreaterEqual(self._contrast(tokens["ab-muted"], tokens["ab-surface"]), 4.5, f"{name} muted/surface")
+            self.assertGreaterEqual(self._contrast(tokens["ab-muted"], tokens["ab-bg"]), 4.5, f"{name} muted/bg")
+            for status in ("accent", "success", "warning", "danger", "purple"):
+                self.assertGreaterEqual(
+                    self._contrast(tokens[f"ab-{status}"], tokens["ab-surface"]), 4.5, f"{name} {status}/surface"
+                )
+                self.assertGreaterEqual(
+                    self._contrast(tokens[f"ab-{status}"], tokens["ab-bg"]), 4.5, f"{name} {status}/bg"
+                )
+            for key in ("claude", "codex", "opencode", "kimi", "minimax", "pi", "omp", "hermes",
+                        "openclaw", "copilot", "cursor", "agy", "gemini", "qwen", "qoder",
+                        "codebuddy", "kilo", "cline", "continue", "crush", "aider", "goose",
+                        "amp", "droid", "openhands", "grok", "mimo", "mock"):
+                self.assertIn(f"ab-p-{key}", tokens, f"{name} missing provider color {key}")
+                self.assertGreaterEqual(
+                    self._contrast(tokens[f"ab-p-{key}"], tokens["ab-surface"]), 3.0,
+                    f"{name} provider {key} contrast",
+                )
+
+    def test_every_provider_has_badge_rule(self) -> None:
+        for name in providers.list_provider_names():
+            self.assertIn(f'.provider-badge[data-provider="{name}"]', self.CSS, name)
+
+    def test_resting_state_colors_not_hover_dependent(self) -> None:
+        # Base row has explicit surface/foreground/border; status variants style
+        # border/background at rest; hover never introduces the only color rule.
+        self.assertRegex(self.CSS, r"\.row\s*\{[^}]*background:\s*var\(--ab-surface\)")
+        self.assertRegex(self.CSS, r"\.row\s*\{[^}]*color:\s*var\(--ab-fg\)")
+        for status in ("running", "queued", "waiting_approval", "completed", "failed", "stopped"):
+            self.assertIn(f'.row[data-status="{status}"]', self.CSS)
+        self.assertIn(":focus-visible", self.CSS)
+        self.assertIn("prefers-reduced-motion", self.CSS)
+        # Ensure no rule hides status colors behind :hover only.
+        for line in self.CSS.splitlines():
+            if ":hover" in line and "border-left-color" in line:
+                self.fail(f"hover-only status border found: {line}")
+
+    def test_html_has_new_controls_and_no_static_old_legend(self) -> None:
+        for needle in ("update-banner", "btn-install-update", "btn-theme", "btn-density", "version-tag", "legend-body"):
+            self.assertIn(needle, self.HTML)
+        self.assertNotIn("<th>Claude Code</th>", self.HTML)
+
+    def test_js_wiring_and_no_stale_symbols(self) -> None:
+        self.assertIn("invalidatePaint", self.JS)
+        self.assertIn("update_apply", self.JS)
+        self.assertIn("babysitter-theme", self.JS)
+        self.assertIn("babysitter-density", self.JS)
+        self.assertIn("legend-models", self.JS)
+        self.assertIn("Models [", self.JS)
+        self.assertIn("director-badge", self.JS)
+        self.assertIn("director-badge", self.CSS)
+        self.assertIn("director", self.STATE_JS)
+        self.assertIn('html[data-density="compact"]', self.CSS)
+        self.assertIn("data.patchTick", self.JS) if "data.patchTick" in self.JS else self.assertIn("paintTick", self.JS)
+        self.assertIn("providers", self.STATE_JS)
+        for stale in (r"\bFLAGS\b", r"\bUNAVAILABLE\b", r"\bDEFAULT_MODE\b", r"\bPROVIDERS\b"):
+            self.assertIsNone(re.search(stale, self.JS), f"stale symbol {stale} still referenced")
+        # Theme detection must not sniff body background luminance anymore.
+        self.assertNotIn("getComputedStyle(document.body).backgroundColor", self.JS)
+        # JS syntax check.
+        proc = subprocess.run(["node", "--check", str(PLUGIN_DIR / "sidecars" / "board" / "app.js")], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        proc = subprocess.run(["node", "--check", str(PLUGIN_DIR / "sidecars" / "board" / "state.mjs")], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        proc = subprocess.run(["node", "--check", str(PLUGIN_DIR / "sidecars" / "board" / "main.mjs")], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_main_sidecar_forwards_update_actions(self) -> None:
+        main_js = (PLUGIN_DIR / "sidecars" / "board" / "main.mjs").read_text(encoding="utf-8")
+        self.assertIn("update_apply", main_js)
+        self.assertIn("update_check", main_js)
+        self.assertIn("'update'", main_js)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

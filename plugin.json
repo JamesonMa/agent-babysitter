@@ -1,13 +1,14 @@
 {
   "name": "agent-babysitter",
   "displayName": "Agent Babysitter",
-  "version": "1.0.0",
-  "description": "Headlessly spawn, monitor, prompt, switch models/modes, discover existing sessions, and gate risky approvals across Claude Code, Codex, and OpenCode — with a live Background Agents control board.",
+  "version": "2.0.0",
+  "description": "Fire-and-forget multi-agent orchestrator: spawn headless workers across Claude Code, Codex, OpenCode, Kimi Code, ChatGPT, MiniMax Code, Pi/Oh My Pi, Hermes, OpenClaw, Copilot CLI, Cursor CLI, Antigravity and more; route cheap models automatically; non-blocking inbox; GitHub auto-updater; live Background Agents control board.",
   "author": "JamesonMa",
   "repository": "https://github.com/JamesonMa/agent-babysitter",
   "suggestedPrompts": [
-    "Discover all my recent Claude Code, Codex, and OpenCode sessions and summarize their status",
-    "Spawn a batch of Claude Code and Codex workers to analyze or refactor tasks concurrently",
-    "Check pending risky approvals and active babysitter sessions"
+    "Delegate mechanical refactors and test runs to cheap workers in the background and report the session IDs",
+    "Show my agent providers, detected backends, and which model each tier will use",
+    "Check the babysitter inbox for finished or failed background work",
+    "Check for Agent Babysitter updates from GitHub"
   ]
 }

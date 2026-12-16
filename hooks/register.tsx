@@ -244,6 +244,8 @@ export const register: Register = on => {
               <Text dimColor>
                 {session.provider}
                 {session.model ? `/${session.model}` : ''}
+                {session.backend && session.backend !== session.provider ? ` (${session.backend})` : ''}
+                {session.tier ? ` · ${session.tier}` : ''}
               </Text>
               <Text dimColor>{age(session.updated_at)}</Text>
               {session.error ? <Text dimColor>{session.error.slice(0, 80)}</Text> : null}

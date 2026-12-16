@@ -136,6 +136,9 @@ class Daemon:
         watcher = threading.Thread(target=self._watch_idle, daemon=True)
         watcher.start()
 
+        if self._should_auto_check():
+            threading.Thread(target=self._auto_update_check, name="babysitter-update-check", daemon=True).start()
+
         try:
             server.serve_forever()
         finally:
@@ -168,6 +171,33 @@ class Daemon:
         try:
             self.info_path.unlink()
         except OSError:
+            pass
+
+    def _should_auto_check(self) -> bool:
+        """Respect config, env opt-out, and the cached check interval."""
+        if os.environ.get("BABYSITTER_DISABLE_UPDATE_CHECK"):
+            return False
+        if not self.manager.config.get("update_auto_check", True):
+            return False
+        interval = int(self.manager.config.get("update_check_interval", 86400) or 86400)
+        try:
+            cached = json.loads((self.state_dir / "update_status.json").read_text(encoding="utf-8"))
+            checked = str(cached.get("checked_at") or "")
+            from datetime import datetime, timezone
+
+            earlier = datetime.fromisoformat(checked.replace("Z", "+00:00"))
+            age = (datetime.now(timezone.utc) - earlier).total_seconds()
+            if 0 <= age < interval:
+                return False
+        except Exception:
+            pass
+        return True
+
+    def _auto_update_check(self) -> None:
+        """Background update check on daemon start when enabled in config."""
+        try:
+            self._call(self.manager.handle_update({"action": "check"}))
+        except Exception:
             pass
 
     def _watch_idle(self) -> None:
@@ -263,11 +293,12 @@ class Daemon:
         return asyncio.run_coroutine_threadsafe(coro, self.loop).result(60)
 
     def rpc(self, body: dict[str, Any]) -> dict[str, Any]:
-        """The model's path: gates apply."""
+        """The model's path: gates and director scoping apply."""
         tool = str(body.get("tool") or "")
         args = body.get("args") or {}
+        director = str(body.get("director") or "").strip() or None
         try:
-            data = self._call(self.manager.call_tool(tool, args))
+            data = self._call(self.manager.call_tool(tool, args, director=director))
         except Exception as exc:
             return {"ok": False, "error": _error_text(exc)}
         return {"ok": True, "data": data}

@@ -7,3 +7,7 @@ Thumbs.db
 *.tmp
 *.log
 node_modules/
+
+.claude/
+*.ppt
+*.pptx

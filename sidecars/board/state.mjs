@@ -43,8 +43,12 @@ function sessionRows(sessionsObj, logsDir) {
       status: s.status || 'unknown',
       mode: s.mode || null,
       model: s.model || '',
+      tier: s.tier || '',
+      backend: s.backend || '',
+      director: s.director || '',
       cwd: s.cwd || '',
       updatedAt: s.updated_at || '',
+      finishedAt: s.finished_at || '',
       turns: Number(s.turns || 0),
       exitCode: s.exit_code ?? null,
       lastMessage,
@@ -119,6 +123,18 @@ function approvalRows(approvalsObj) {
   return rows
 }
 
+function readVersion(stateDir) {
+  for (const candidate of [join(stateDir, '..', 'VERSION'), join(stateDir, 'VERSION')]) {
+    try {
+      const text = readFileSync(candidate, 'utf-8').trim()
+      if (text) return text.split('\n')[0].trim()
+    } catch {
+      // try next candidate
+    }
+  }
+  return ''
+}
+
 export async function readState(stateDir) {
   const sessions = sessionRows(
     readJson(join(stateDir, 'sessions.json'), {}),
@@ -126,6 +142,9 @@ export async function readState(stateDir) {
   )
   const approvals = approvalRows(readJson(join(stateDir, 'approvals.json'), {}))
   const config = readJson(join(stateDir, 'config.json'), {})
+  const providersDoc = readJson(join(stateDir, 'providers.json'), {})
+  const providers = Array.isArray(providersDoc && providersDoc.providers) ? providersDoc.providers : []
+  const updateDoc = readJson(join(stateDir, 'update_status.json'), null)
 
   // Reconcile sessions if approvals.json was flushed slightly ahead of sessions.json.
   const approvalById = new Map(approvals.map(a => [a.approvalId, a]))
@@ -153,6 +172,9 @@ export async function readState(stateDir) {
     sessions,
     approvals,
     counts,
+    providers,
+    update: updateDoc && typeof updateDoc === 'object' ? updateDoc : null,
+    version: readVersion(stateDir),
     activeSlots: counts.running || 0,
     maxConcurrent: Number(config.max_concurrent || 16),
     fetchedAt: Date.now(),
