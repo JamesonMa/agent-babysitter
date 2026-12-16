@@ -2,7 +2,8 @@
 // approve / deny / stop / send / set-mode actions forwarded to the daemon's
 // user path (the user has already decided, so the risky-prompt gate is skipped).
 import { SidecarApp, Response } from 'sidecar_sdk'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { readState, readLogLines } from './state.mjs'
@@ -11,9 +12,21 @@ import { performAction } from './daemon_api.mjs'
 const here = dirname(fileURLToPath(import.meta.url))
 const pluginRoot = join(here, '..', '..')
 
-const STATE_DIR = process.env.BABYSITTER_STATE_DIR || join(pluginRoot, 'state')
+const STATE_DIR = process.env.BABYSITTER_STATE_DIR || (existsSync(join(pluginRoot, '.git')) ? join(pluginRoot, 'state') : join(homedir(), '.agent-babysitter', 'state'))
 const SERVER_DIR = process.env.BABYSITTER_SERVER_DIR || join(pluginRoot, 'server')
-const PYTHON = process.env.BABYSITTER_PYTHON || (process.platform === 'win32' ? 'python' : 'python3')
+
+function resolvePython() {
+  if (process.env.BABYSITTER_PYTHON) return process.env.BABYSITTER_PYTHON
+  try {
+    const data = JSON.parse(readFileSync(join(STATE_DIR, 'python.json'), 'utf-8'))
+    if (data && typeof data.python === 'string' && data.python) return data.python
+  } catch {
+    // fall through to PATH default
+  }
+  return process.platform === 'win32' ? 'python' : 'python3'
+}
+
+const PYTHON = resolvePython()
 
 const ACTIONS = new Set(['stop', 'send', 'set_mode', 'decide', 'update_apply', 'update_check'])
 
@@ -61,10 +74,15 @@ app.api('/api/action', async data => {
   try {
     if (action === 'update_apply' || action === 'update_check') {
       const sub = action === 'update_apply' ? 'apply' : 'check'
+      // Allowlist update args from the browser; never forward arbitrary fields.
+      const safeArgs = { action: sub }
+      if (typeof args.channel === 'string' && ['stable', 'beta'].includes(args.channel)) {
+        safeArgs.channel = args.channel
+      }
       return await performAction(
         STATE_DIR,
         'update',
-        { ...args, action: sub },
+        safeArgs,
         { serverDir: SERVER_DIR, python: PYTHON, timeoutMs: 120000 },
       )
     }

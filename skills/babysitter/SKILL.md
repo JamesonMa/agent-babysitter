@@ -44,7 +44,7 @@ Valid `provider` values (aliases resolved automatically):
 
 - `babysitter_providers` reports installed status, version, capabilities, modes, **models (tiers + known ids + detected model)**, install hints, and detected backend/model.
 - Install Babysitter into any director agent with:
-  `python scripts/install_agents.py --agent <name>` (or `--all`; no flags auto-detects installed agents).
+  `python ~/.agent-babysitter/scripts/install_agents.py --agent <name>` (or `--all`; no flags auto-detects installed agents; from a checkout use `python scripts/install_agents.py`).
 
 ## Tool workflow
 
@@ -55,7 +55,7 @@ Valid `provider` values (aliases resolved automatically):
 5. **Stop:** `babysitter_stop` (`session_id` or `all: true`).
 6. **Approvals:** `babysitter_approvals` -> ask user -> `babysitter_decide`.
 7. **Discover prior work:** `babysitter_discover` across all agent session stores.
-8. **Updates:** `babysitter_update` (`check` / `apply` / `status`). Applies atomically, preserves `state/`, restarts the daemon on next use.
+8. **Updates:** `babysitter_update` (`check` / `apply` / `status`). `check`/`status` are read-only; `apply` requires the user (panel or `python server/updater.py apply`) and verifies a published SHA-256 digest. Preserves `state/` and local dotfiles, restarts the daemon on next use.
 9. **Config:** `babysitter_config` — `max_concurrent`, `default_models`, `default_modes`, `model_policy`, `notify_webhook_url`, `custom_providers` (wire any CLI), custom policy regex rules.
 
 ## Reporting back to the user

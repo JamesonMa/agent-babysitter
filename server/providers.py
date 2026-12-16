@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -42,6 +43,7 @@ class ProviderSpec:
     pre_args: tuple[str, ...] = ()
     output_args: tuple[str, ...] = ()
     post_args: tuple[str, ...] = ()
+    mode_flags_first: bool = False
     npm_candidates: tuple[str, ...] = ()
     install_hint: str = ""
     session_dirs: tuple[str, ...] = ()
@@ -391,6 +393,7 @@ _CORE_SPECS: tuple[ProviderSpec, ...] = (
         modes=(("default", ()), ("auto", ("--yolo",))),
         default_mode="default",
         pre_args=("run",),
+        mode_flags_first=True,
         prompt_flag=(),
         model_flag=("--model",),
         resume_flag=("--session",),
@@ -522,6 +525,7 @@ for _spec in _CORE_SPECS:
         _ALIASES[_alias.lower()] = _spec.name
 
 _CUSTOM_SPECS: dict[str, ProviderSpec] = {}
+_CUSTOM_ALIASES: dict[str, str] = {}
 _VERSION_CACHE: dict[str, str | None] = {}
 
 
@@ -530,6 +534,8 @@ def normalize_provider(provider: str) -> str:
     key = str(provider or "").strip().lower()
     if key in _ALIASES:
         return _ALIASES[key]
+    if key in _CUSTOM_ALIASES:
+        return _CUSTOM_ALIASES[key]
     if key in _CUSTOM_SPECS:
         return key
     return key
@@ -563,11 +569,26 @@ def register_custom_provider(spec_dict: dict[str, Any]) -> ProviderSpec:
     """Register a user-defined CLI adapter from config (``custom_providers``)."""
     if not isinstance(spec_dict, dict):
         raise ValueError("custom provider must be an object")
-    name = normalize_provider(str(spec_dict.get("name") or ""))
+    name = str(spec_dict.get("name") or "").strip().lower()
     if not name:
         raise ValueError("custom provider needs a 'name'")
-    if name in PROVIDERS:
-        raise ValueError(f"custom provider cannot replace built-in '{name}'")
+    if name in PROVIDERS or name in _ALIASES:
+        raise ValueError(f"custom provider name '{name}' collides with a built-in provider or alias")
+    if name in _CUSTOM_SPECS:
+        raise ValueError(f"custom provider '{name}' is already registered")
+    raw_aliases = spec_dict.get("aliases", [])
+    if isinstance(raw_aliases, str):
+        raw_aliases = [raw_aliases]
+    clean_aliases: list[str] = []
+    for raw_alias in raw_aliases:
+        alias = str(raw_alias).strip().lower()
+        if not alias:
+            continue
+        if alias in PROVIDERS or alias in _ALIASES or alias in _CUSTOM_ALIASES or alias in _CUSTOM_SPECS:
+            raise ValueError(f"custom provider alias '{alias}' collides with an existing provider or alias")
+        if alias == name:
+            raise ValueError(f"custom provider alias '{alias}' duplicates its own name")
+        clean_aliases.append(alias)
     binaries = spec_dict.get("binaries") or ([spec_dict["command"]] if spec_dict.get("command") else [name])
     if isinstance(binaries, str):
         binaries = [binaries]
@@ -576,7 +597,8 @@ def register_custom_provider(spec_dict: dict[str, Any]) -> ProviderSpec:
     if isinstance(raw_modes, dict):
         for mode, flags in raw_modes.items():
             if isinstance(flags, str):
-                flags = shlex.split(flags)
+                flags = shlex.split(flags, posix=(os.name != "nt"))
+                flags = [f[1:-1] if len(f) >= 2 and f[0] == '"' and f[-1] == '"' else f for f in flags]
             modes.append((str(mode), tuple(str(f) for f in (flags or []))))
     elif isinstance(raw_modes, (list, tuple)):
         for mode in raw_modes:
@@ -599,7 +621,7 @@ def register_custom_provider(spec_dict: dict[str, Any]) -> ProviderSpec:
         name=name,
         display_name=str(spec_dict.get("display_name") or name),
         binaries=tuple(str(b) for b in binaries),
-        aliases=tuple(str(a).lower() for a in spec_dict.get("aliases", [])),
+        aliases=tuple(clean_aliases),
         headless_style="generic",
         modes=tuple(modes),
         default_mode=default_mode,
@@ -616,16 +638,14 @@ def register_custom_provider(spec_dict: dict[str, Any]) -> ProviderSpec:
         capabilities=("headless", "custom"),
     )
     _CUSTOM_SPECS[name] = spec
-    _ALIASES[name] = name
     for alias in spec.aliases:
-        _ALIASES[alias] = name
+        _CUSTOM_ALIASES[alias] = name
     return spec
 
 
 def clear_custom_providers() -> None:
     _CUSTOM_SPECS.clear()
-    for key in [k for k in _ALIASES if k not in PROVIDERS and not any(k in s.aliases for s in _CORE_SPECS)]:
-        _ALIASES.pop(key, None)
+    _CUSTOM_ALIASES.clear()
 
 
 # Backwards-compatible module-level maps derived from the registry.
@@ -690,12 +710,72 @@ def _npm_bin_dir() -> Path | None:
     return home_npm if home_npm.is_dir() else None
 
 
+def _resolve_batch_shim(cmd_path: Path) -> list[str] | None:
+    """Resolve an npm/cmd-shim .cmd/.bat wrapper to its direct node script or .exe.
+
+    Running prompts through ``cmd.exe /c`` lets cmd metacharacters/quotes inject
+    commands, so we never execute batch shims through a shell.
+    """
+    if os.name != "nt":
+        return None
+    try:
+        text = cmd_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    rels: list[str] = []
+    for match in re.finditer(r"(?:%dp0%|%~dp0)\\([^\"\r\n]+)", text, re.IGNORECASE):
+        rel = match.group(1).strip().strip('"')
+        rel = re.split(r"\s+%\*", rel)[0].strip()
+        if rel:
+            rels.append(rel)
+    for rel in rels:
+        candidate = (cmd_path.parent / rel.replace("\\", "/")).resolve()
+        if not candidate.is_file():
+            continue
+        suffix = candidate.suffix.lower()
+        if suffix in (".js", ".mjs", ".cjs"):
+            node = cmd_path.parent / "node.exe"
+            node_path = str(node) if node.is_file() else shutil.which("node")
+            if node_path:
+                return [node_path, str(candidate)]
+        if suffix in (".exe", ".com"):
+            return [str(candidate)]
+        try:
+            head = candidate.read_bytes()[:160]
+        except OSError:
+            continue
+        first_line = head.splitlines()[0].lower() if head else b""
+        if head.startswith(b"#!") and b"node" in first_line:
+            node = cmd_path.parent / "node.exe"
+            node_path = str(node) if node.is_file() else shutil.which("node")
+            if node_path:
+                return [node_path, str(candidate)]
+    return None
+
+
+def _resolve_batch_or_raise(canonical: str, path_str: str) -> list[str]:
+    resolved = _resolve_batch_shim(Path(path_str))
+    if resolved:
+        return resolved
+    raise FileNotFoundError(
+        f"CLI shim for '{canonical}' is a batch file that could not be resolved to a direct "
+        f"executable safely: {path_str}. Point BABYSITTER_CLI_{canonical.upper().replace('-', '_')} "
+        "at the underlying .exe/.js entry instead."
+    )
+
+
 def _env_cli_override(provider: str) -> list[str] | None:
     key = "BABYSITTER_CLI_" + provider.upper().replace("-", "_")
     val = os.environ.get(key)
     if not val:
         return None
-    parts = shlex.split(val, posix=(os.name != "nt"))
+    if os.name == "nt":
+        parts = shlex.split(val, posix=False)
+        parts = [p[1:-1] if len(p) >= 2 and p[0] == '"' and p[-1] == '"' else p for p in parts]
+        if len(parts) == 1 and parts[0].lower().endswith((".cmd", ".bat")):
+            return _resolve_batch_or_raise(provider, parts[0])
+    else:
+        parts = shlex.split(val)
     return parts or None
 
 
@@ -739,7 +819,7 @@ def resolve_cli_prefix(provider: str) -> list[str]:
                         found = str(cand)
                 if found:
                     if found.lower().endswith((".cmd", ".bat")):
-                        return ["cmd.exe", "/d", "/s", "/c", found]
+                        return _resolve_batch_or_raise(canonical, found)
                     return [found]
         hint = f" Install it with: {spec.install_hint}" if spec.install_hint else ""
         raise FileNotFoundError(
@@ -871,8 +951,12 @@ def build_command(
         return CommandSpec(argv=[*prefix, "-c", script, payload])
 
     spec = _spec(canonical)
-    args = [*prefix, *spec.pre_args]
-    args.extend(flags)
+    args = [*prefix]
+    if spec.mode_flags_first:
+        args.extend(flags)
+    args.extend(spec.pre_args)
+    if not spec.mode_flags_first:
+        args.extend(flags)
     if model and spec.model_flag:
         args.extend([*spec.model_flag, model])
     if effort and spec.effort_flag:
@@ -1099,7 +1183,10 @@ def discover_existing_sessions(
     seen: set[tuple[str, str]] = set()
     unique: list[dict[str, Any]] = []
     for row in results:
-        key = (str(row.get("provider")), str(row.get("log_path")))
+        key = (
+            str(row.get("provider")),
+            str(row.get("log_path") or row.get("external_session_id") or ""),
+        )
         if key in seen:
             continue
         seen.add(key)
@@ -1182,12 +1269,13 @@ def _discover_opencode_sessions(limit: int = 30) -> list[dict[str, Any]]:
     for row in parsed[:limit]:
         if not isinstance(row, dict):
             continue
+        time_obj = row.get("time") if isinstance(row.get("time"), dict) else {}
         items.append(
             {
                 "provider": "opencode",
                 "external_session_id": row.get("id") or row.get("sessionID") or "",
                 "cwd": row.get("directory") or row.get("cwd"),
-                "updated_at": str(row.get("updated") or row.get("time", {}).get("updated", "") or ""),
+                "updated_at": str(row.get("updated") or time_obj.get("updated", "") or ""),
                 "preview": str(row.get("title") or "")[:200],
                 "log_path": None,
             }
@@ -1195,15 +1283,55 @@ def _discover_opencode_sessions(limit: int = 30) -> list[dict[str, Any]]:
     return items
 
 
+def is_allowed_external_log_path(log_path: str) -> bool:
+    """True when `log_path` resolves inside a known agent session store."""
+    try:
+        resolved = Path(log_path).expanduser().resolve()
+        home = Path.home().resolve()
+        roots: list[Path] = []
+        for spec in [*_CORE_SPECS, *_CUSTOM_SPECS.values()]:
+            for rel in spec.session_dirs:
+                roots.append((home / rel).resolve())
+        roots.extend(
+            [
+                (home / ".claude" / "projects").resolve(),
+                (home / ".codex" / "sessions").resolve(),
+            ]
+        )
+        for root in roots:
+            try:
+                resolved.relative_to(root)
+                return resolved.is_file()
+            except ValueError:
+                continue
+    except OSError:
+        return False
+    return False
+
+
 def read_external_log_tail(log_path: str, tail: int = 40) -> list[dict[str, Any]]:
     """Read and parse the last `tail` JSONL records of an external session file."""
     path = Path(log_path)
     if not path.is_file():
         raise FileNotFoundError(f"External log file not found: {log_path}")
-    with path.open("r", encoding="utf-8", errors="replace") as fh:
-        lines = fh.readlines()
+    if not is_allowed_external_log_path(str(path)):
+        raise ValueError(
+            "external_log_path must be inside a known agent session store (see babysitter_discover)."
+        )
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as bfh:
+            if size > 256 * 1024:
+                bfh.seek(size - 256 * 1024)
+                chunk = bfh.read().decode("utf-8", errors="replace")
+                lines = chunk.splitlines()[1:]  # drop partial first line
+            else:
+                lines = bfh.read().decode("utf-8", errors="replace").splitlines()
+    except OSError as exc:
+        raise FileNotFoundError(f"External log file could not be read: {log_path}") from exc
+    count = max(1, min(int(tail), 5000))
     events: list[dict[str, Any]] = []
-    for raw in lines[-tail:]:
+    for raw in lines[-count:]:
         parsed = parse_stream_line("external", raw)
         if parsed["kind"] != "empty":
             # Drop the raw payload blob; keep only the readable fields.
@@ -1218,7 +1346,7 @@ def read_external_log_tail(log_path: str, tail: int = 40) -> list[dict[str, Any]
     return events
 
 
-def provider_catalog() -> list[dict[str, Any]]:
+def provider_catalog(policy: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     """Fast, probe-free capability metadata for every provider (UI + tools)."""
     rows: list[dict[str, Any]] = []
     for spec in [*_CORE_SPECS, *_CUSTOM_SPECS.values()]:
@@ -1233,7 +1361,7 @@ def provider_catalog() -> list[dict[str, Any]]:
                 "install_hint": spec.install_hint,
                 "experimental": spec.experimental,
                 "capabilities": list(spec.capabilities),
-                "models": models.models_for_provider(spec.name),
+                "models": models.models_for_provider(spec.name, policy=policy),
             }
         )
     return rows

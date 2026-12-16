@@ -77,17 +77,32 @@ export async function ensureDaemon(stateDir, { serverDir, python, timeoutMs = 15
   const script = join(dir, 'daemon.py')
   if (!existsSync(script)) throw new Error(`the babysitter daemon script is missing: ${script}`)
 
-  const child = spawn(py, [script, '--state-dir', stateDir], {
-    detached: true,
-    stdio: 'ignore',
-    windowsHide: true,
-  })
+  let spawnError = null
+  let exitedEarly = null
+  let child
+  try {
+    child = spawn(py, [script, '--state-dir', stateDir], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+    })
+  } catch (err) {
+    throw new Error(`Cannot start the babysitter daemon: ${py} (${err.message})`)
+  }
+  child.once('error', err => { spawnError = err })
+  child.once('exit', code => { if (code !== 0) exitedEarly = code })
   child.unref()
 
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
     const info = readDaemonInfo(stateDir)
     if (info) return info
+    if (spawnError) {
+      throw new Error(`Cannot start the babysitter daemon: ${py} (${spawnError.message})`)
+    }
+    if (exitedEarly !== null) {
+      throw new Error(`the babysitter daemon exited immediately (code ${exitedEarly})`)
+    }
     await sleep(200)
   }
   throw new Error('the babysitter daemon did not start')

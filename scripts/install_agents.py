@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -29,7 +30,7 @@ from typing import Any
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
 EXCLUDES = {".git", "state", "__pycache__", "node_modules", ".pytest_cache", ".claude"}
-EXCLUDE_SUFFIXES = {".pyc", ".pyo"}
+EXCLUDE_SUFFIXES = {".pyc", ".pyo", ".ppt", ".pptx"}
 
 MASTER_DIR_NAME = ".agent-babysitter"
 SKILL_MAX = 40
@@ -74,7 +75,7 @@ AGENTS: dict[str, dict[str, Any]] = {
             config_rel=".gemini/config/plugins/agent-babysitter/mcp_config.json",
             config_format="mcpServers",
             tree_rel=".gemini/config/plugins/agent-babysitter",
-            detect_dirs=(".gemini/config/plugins", ".gemini"),
+            detect_dirs=(".gemini/config/plugins",),
             install_hint="Install Antigravity.",
             uses_master=False,
         ),
@@ -182,7 +183,7 @@ AGENTS: dict[str, dict[str, Any]] = {
             binaries=("gemini",),
             config_rel=".gemini/settings.json",
             config_format="mcpServers",
-            detect_dirs=(".gemini",),
+            detect_dirs=(".gemini/settings.json",),
             install_hint="npm install -g @google/gemini-cli",
         ),
         _agent(
@@ -276,6 +277,51 @@ AGENTS: dict[str, dict[str, Any]] = {
             detect_dirs=(".openhands",),
             install_hint="Install OpenHands CLI.",
         ),
+        _agent(
+            "qoder", "Qoder CLI",
+            binaries=("qodercli", "qoder"),
+            config_rel=".qoder/mcp.json",
+            config_format="mcpServers",
+            skill_rel=".qoder/skills/agent-babysitter/SKILL.md",
+            detect_dirs=(".qoder",),
+            install_hint="npm install -g @qoder-ai/qodercli",
+        ),
+        _agent(
+            "codebuddy", "CodeBuddy Code",
+            binaries=("codebuddy", "cbc"),
+            config_rel=".codebuddy/mcp.json",
+            config_format="mcpServers",
+            skill_rel=".codebuddy/skills/agent-babysitter/SKILL.md",
+            detect_dirs=(".codebuddy",),
+            install_hint="npm install -g @tencent-ai/codebuddy-code",
+        ),
+        _agent(
+            "kilo", "Kilo Code CLI",
+            binaries=("kilo",),
+            config_rel=".kilo/mcp.json",
+            config_format="mcpServers",
+            skill_rel=".kilo/skills/agent-babysitter/SKILL.md",
+            detect_dirs=(".kilo",),
+            install_hint="npm install -g @kilocode/cli",
+        ),
+        _agent(
+            "grok", "Grok CLI",
+            binaries=("grok",),
+            config_rel=".grok/mcp.json",
+            config_format="mcpServers",
+            skill_rel=".grok/skills/agent-babysitter/SKILL.md",
+            detect_dirs=(".grok",),
+            install_hint="npm install -g @xai-official/grok",
+        ),
+        _agent(
+            "mimo", "MiMo Code",
+            binaries=("mimo", "mimocode"),
+            config_rel=".config/mimocode/mcp.json",
+            config_format="mcpServers",
+            skill_rel=".config/mimocode/skills/agent-babysitter/SKILL.md",
+            detect_dirs=(".config/mimocode", ".mimocode"),
+            install_hint="Install MiMo Code: https://mimo.xiaomi.com/install",
+        ),
     ]
 }
 
@@ -308,9 +354,17 @@ AGENT_ALIASES: dict[str, str] = {
     "cursor-cli": "cursor",
     "cursor-agent": "cursor",
     "anti-gravity": "antigravity",
-    "agy": "antigravity",
     "gemini-cli": "gemini",
     "qwen-code": "qwen",
+    "qoder-cli": "qoder",
+    "qodercli": "qoder",
+    "codebuddy-code": "codebuddy",
+    "tencent-codebuddy": "codebuddy",
+    "cbc": "codebuddy",
+    "kilocode": "kilo",
+    "kilo-code": "kilo",
+    "mimo-code": "mimo",
+    "mimocode": "mimo",
     "factory": "droid",
     "factory-droid": "droid",
     "cline-cli": "cline",
@@ -408,7 +462,11 @@ def _copy_tree(src: Path, dest: Path, dry_run: bool = False) -> list[str]:
     return written
 
 
-def _write_provider_catalog(dest: Path, dry_run: bool = False) -> None:
+def _write_provider_catalog(
+    dest: Path,
+    dry_run: bool = False,
+    state_dir: Path | str | None = None,
+) -> None:
     """Seed state/providers.json so the board/legend knows all providers before first daemon start."""
     if dry_run:
         return
@@ -422,7 +480,8 @@ def _write_provider_catalog(dest: Path, dry_run: bool = False) -> None:
             "providers": providers.provider_catalog(),
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
-        _write_text(dest / "state" / "providers.json", json.dumps(payload, indent=2, ensure_ascii=False) + "\n", dry_run)
+        target_state = Path(state_dir) if state_dir else dest / "state"
+        _write_text(target_state / "providers.json", json.dumps(payload, indent=2, ensure_ascii=False) + "\n", dry_run)
     except Exception:
         pass
 
@@ -431,27 +490,112 @@ def _write_text(path: Path, text: str, dry_run: bool = False) -> None:
     if dry_run:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    tmp = path.with_suffix(path.suffix + f".tmp{os.getpid()}")
+    last_err: Exception | None = None
+    for attempt in range(6):
+        try:
+            tmp.write_text(text, encoding="utf-8")
+            os.replace(tmp, path)
+            return
+        except OSError as exc:
+            last_err = exc
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            time.sleep(0.1 * (attempt + 1))
+    raise RuntimeError(f"Could not write {path}: {last_err}")
 
 
 def _read_json(path: Path) -> dict[str, Any]:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
         return data if isinstance(data, dict) else {}
     except (OSError, json.JSONDecodeError):
         return {}
 
 
-def _mcp_entry(python_exe: str, script_path: str, director: str | None = None) -> dict[str, Any]:
+def _strip_jsonc(text: str) -> str:
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_str = False
+    escape = False
+    while i < n:
+        c = text[i]
+        if in_str:
+            out.append(c)
+            if escape:
+                escape = False
+            elif c == "\\":
+                escape = True
+            elif c == '"':
+                in_str = False
+            i += 1
+            continue
+        if c == '"':
+            in_str = True
+            out.append(c)
+            i += 1
+            continue
+        if c == "/" and i + 1 < n and text[i + 1] == "/":
+            while i < n and text[i] not in "\r\n":
+                i += 1
+            continue
+        if c == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                i += 1
+            i += 2
+            continue
+        out.append(c)
+        i += 1
+    cleaned = "".join(out)
+    return re.sub(r",\s*([}\]])", r"\1", cleaned)
+
+
+def _read_json_for_merge(path: Path, jsonc: bool = False) -> dict[str, Any]:
+    """Load a user config for merging without ever clobbering unparseable data."""
+    if not path.is_file():
+        return {}
+    try:
+        raw = path.read_text(encoding="utf-8-sig")
+    except OSError as exc:
+        raise SystemExit(f"Cannot read {path}: {exc}")
+    if not raw.strip():
+        return {}
+    candidate = _strip_jsonc(raw) if jsonc else raw
+    try:
+        data = json.loads(candidate)
+    except json.JSONDecodeError as exc:
+        raise SystemExit(
+            f"Refusing to overwrite {path}: existing file is not valid JSON ({exc}). "
+            "Fix it or add the agent-babysitter MCP server manually."
+        )
+    if not isinstance(data, dict):
+        raise SystemExit(f"Refusing to overwrite {path}: expected a JSON object at the top level.")
+    return data
+
+
+def _env_block(director: str | None, state_dir: str | None) -> dict[str, str]:
     env = {"PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1"}
     if director:
         env["BABYSITTER_DIRECTOR"] = director
+    if state_dir:
+        env["BABYSITTER_STATE_DIR"] = state_dir
+    return env
+
+
+def _mcp_entry(
+    python_exe: str,
+    script_path: str,
+    director: str | None = None,
+    state_dir: str | None = None,
+) -> dict[str, Any]:
     return {
         "command": python_exe,
         "args": [script_path],
-        "env": env,
+        "env": _env_block(director, state_dir),
     }
 
 
@@ -461,12 +605,13 @@ def _write_json_mcp(
     script_path: str,
     dry_run: bool,
     director: str | None = None,
+    state_dir: str | None = None,
 ) -> None:
-    data = _read_json(path)
+    data = _read_json_for_merge(path)
     servers = data.get("mcpServers")
     if not isinstance(servers, dict):
         servers = {}
-    servers["agent-babysitter"] = _mcp_entry(python_exe, script_path, director)
+    servers["agent-babysitter"] = _mcp_entry(python_exe, script_path, director, state_dir)
     data["mcpServers"] = servers
     _write_text(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n", dry_run)
 
@@ -477,82 +622,168 @@ def _write_opencode_config(
     script_path: str,
     dry_run: bool,
     director: str | None = None,
+    state_dir: str | None = None,
 ) -> None:
-    data = _read_json(path)
+    data = _read_json_for_merge(path)
     mcp = data.get("mcp")
     if not isinstance(mcp, dict):
         mcp = {}
-    env = {"PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1"}
-    if director:
-        env["BABYSITTER_DIRECTOR"] = director
     mcp["agent-babysitter"] = {
         "type": "local",
         "command": [python_exe, script_path],
         "enabled": True,
-        "environment": env,
+        "environment": _env_block(director, state_dir),
     }
     data["mcp"] = mcp
     _write_text(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n", dry_run)
 
 
-def _write_zed_config(path: Path, python_exe: str, script_path: str, dry_run: bool) -> None:
-    data = _read_json(path)
+def _write_zed_config(
+    path: Path,
+    python_exe: str,
+    script_path: str,
+    dry_run: bool,
+    director: str | None = None,
+    state_dir: str | None = None,
+) -> None:
+    data = _read_json_for_merge(path, jsonc=True)
     servers = data.get("context_servers")
     if not isinstance(servers, dict):
         servers = {}
     servers["agent-babysitter"] = {
-        "command": {"path": python_exe, "args": [script_path]},
+        "command": {
+            "path": python_exe,
+            "args": [script_path],
+            "env": _env_block(director or "zed", state_dir),
+        },
         "settings": {},
     }
     data["context_servers"] = servers
     _write_text(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n", dry_run)
 
 
-def _write_codex_toml(path: Path, python_exe: str, script_path: str, dry_run: bool) -> None:
+def _strip_agent_babysitter_toml(text: str) -> str:
+    lines = text.splitlines()
+    out: list[str] = []
+    i = 0
+    n = len(lines)
+
+    def is_header(line: str) -> bool:
+        s = line.strip()
+        return s.startswith("[") and s.endswith("]")
+
+    def is_ab_header(line: str) -> bool:
+        s = line.strip()
+        return s == "[mcp_servers.agent-babysitter]" or s.startswith("[mcp_servers.agent-babysitter.")
+
+    while i < n:
+        line = lines[i]
+        stripped = line.strip()
+        if stripped == "# agent-babysitter:start":
+            i += 1
+            while i < n and lines[i].strip() != "# agent-babysitter:end":
+                i += 1
+            if i < n and lines[i].strip() == "# agent-babysitter:end":
+                i += 1
+            continue
+        if stripped == "# agent-babysitter:end":
+            i += 1
+            continue
+        if is_header(stripped) and is_ab_header(stripped):
+            i += 1
+            while i < n:
+                s2 = lines[i].strip()
+                if is_header(s2) and not is_ab_header(s2):
+                    break
+                i += 1
+            continue
+        out.append(line)
+        i += 1
+    return "\n".join(out).strip()
+
+
+def _write_codex_toml(
+    path: Path,
+    python_exe: str,
+    script_path: str,
+    dry_run: bool,
+    state_dir: str | None = None,
+) -> None:
     start = "# agent-babysitter:start"
     end = "# agent-babysitter:end"
     win_py = python_exe.replace("\\", "\\\\")
     win_srv = script_path.replace("\\", "\\\\")
-    block = (
-        f"{start}\n"
-        "[mcp_servers.agent-babysitter]\n"
-        f'command = "{win_py}"\n'
-        f'args = ["{win_srv}"]\n'
-        "[mcp_servers.agent-babysitter.env]\n"
-        'PYTHONIOENCODING = "utf-8"\n'
-        'PYTHONUNBUFFERED = "1"\n'
-        'BABYSITTER_DIRECTOR = "codex"\n'
-        f"{end}\n"
-    )
+    win_state = state_dir.replace("\\", "\\\\") if state_dir else ""
+    block_lines = [
+        start,
+        "[mcp_servers.agent-babysitter]",
+        f'command = "{win_py}"',
+        f'args = ["{win_srv}"]',
+        "[mcp_servers.agent-babysitter.env]",
+        'PYTHONIOENCODING = "utf-8"',
+        'PYTHONUNBUFFERED = "1"',
+        'BABYSITTER_DIRECTOR = "codex"',
+    ]
+    if win_state:
+        block_lines.append(f'BABYSITTER_STATE_DIR = "{win_state}"')
+    block_lines.append(end)
+    block = "\n".join(block_lines) + "\n"
     existing = ""
     try:
-        existing = path.read_text(encoding="utf-8")
+        existing = path.read_text(encoding="utf-8-sig")
     except OSError:
         pass
-    if start in existing and end in existing:
-        pre = existing.split(start, 1)[0]
-        post = existing.split(end, 1)[1].lstrip("\n")
-        new_text = pre + block + post
-    else:
-        new_text = existing.rstrip() + "\n\n" + block if existing.strip() else block
+    base = _strip_agent_babysitter_toml(existing)
+    new_text = (base + "\n\n" + block) if base else block
+    try:
+        import tomllib  # type: ignore
+
+        tomllib.loads(new_text)
+    except ImportError:
+        pass
+    except Exception as exc:
+        raise SystemExit(f"Refusing to write {path}: merged TOML would be invalid ({exc}).")
     _write_text(path, new_text, dry_run)
 
 
-def _write_claude_plugin_config(path: Path, python_exe: str, dry_run: bool) -> None:
+def _write_claude_plugin_config(
+    path: Path,
+    python_exe: str,
+    dry_run: bool,
+    state_dir: str | None = None,
+) -> None:
     cfg = {
         "mcpServers": {
             "agent-babysitter": {
                 "command": python_exe,
                 "args": ["${CLAUDE_PLUGIN_ROOT}/server/babysitter_mcp.py"],
-                "env": {
-                    "PYTHONIOENCODING": "utf-8",
-                    "PYTHONUNBUFFERED": "1",
-                    "BABYSITTER_DIRECTOR": "claude",
-                },
+                "env": _env_block("claude", state_dir),
             }
         }
     }
     _write_text(path, json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", dry_run)
+
+
+def _copy_state_into_shared(src_state: Path, shared_state: Path, dry_run: bool = False) -> None:
+    """Best-effort migrate legacy per-tree state into the shared state dir."""
+    if dry_run or not src_state.is_dir():
+        return
+    try:
+        for entry in src_state.rglob("*"):
+            rel = entry.relative_to(src_state)
+            # Runtime daemon endpoint/lock files are process-local, never migrate them.
+            if rel.parts and rel.parts[0] in ("daemon.json", "daemon.lock", "python.json"):
+                continue
+            target = shared_state / rel
+            if entry.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            if target.exists():
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(entry, target)
+    except OSError:
+        pass
 
 
 def detect_installed(home: Path) -> list[str]:
@@ -605,12 +836,18 @@ def _master_dir(home: Path) -> Path:
 def install(selected: list[str], home: Path, python_exe: str, dry_run: bool = False) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
     master = _master_dir(home)
+    shared_state = master / "state"
+    shared_state_str = str(shared_state)
     master_script = str(master / "server" / "babysitter_mcp.py")
     need_master = any(AGENTS[name]["uses_master"] for name in selected)
     if need_master:
         _copy_tree(REPO_ROOT, master, dry_run=dry_run)
-        _write_provider_catalog(master, dry_run=dry_run)
+        _copy_state_into_shared(master / "state", shared_state, dry_run=dry_run)
+        _write_provider_catalog(master, dry_run=dry_run, state_dir=shared_state)
         results.append({"agent": "master", "action": "copied", "path": str(master), "dry_run": dry_run})
+    if not dry_run:
+        shared_state.mkdir(parents=True, exist_ok=True)
+        _write_text(shared_state / "python.json", json.dumps({"python": python_exe}) + "\n", dry_run)
 
     mcp_rel = (REPO_ROOT / "skills" / "babysitter" / "SKILL.md").read_text(encoding="utf-8")
     root_skill = (REPO_ROOT / "SKILL.md").read_text(encoding="utf-8")
@@ -622,14 +859,22 @@ def install(selected: list[str], home: Path, python_exe: str, dry_run: bool = Fa
         if spec["tree_rel"]:
             dest = _rel_home(home, spec["tree_rel"])
             _copy_tree(REPO_ROOT, dest, dry_run=dry_run)
-            _write_provider_catalog(dest, dry_run=dry_run)
+            _copy_state_into_shared(dest / "state", shared_state, dry_run=dry_run)
+            _write_provider_catalog(dest, dry_run=dry_run, state_dir=shared_state)
             script_path = str(dest / "server" / "babysitter_mcp.py")
             actions.append({"action": "copied tree", "path": str(dest)})
             if name == "claude":
-                _write_claude_plugin_config(dest / ".mcp.json", python_exe, dry_run)
+                _write_claude_plugin_config(dest / ".mcp.json", python_exe, dry_run, state_dir=shared_state_str)
                 actions.append({"action": "wrote MCP config", "path": str(dest / ".mcp.json")})
             elif name == "antigravity":
-                _write_json_mcp(dest / "mcp_config.json", python_exe, script_path, dry_run, director="antigravity")
+                _write_json_mcp(
+                    dest / "mcp_config.json",
+                    python_exe,
+                    script_path,
+                    dry_run,
+                    director="antigravity",
+                    state_dir=shared_state_str,
+                )
                 actions.append({"action": "wrote MCP config", "path": str(dest / "mcp_config.json")})
         else:
             script_path = master_script
@@ -647,13 +892,13 @@ def install(selected: list[str], home: Path, python_exe: str, dry_run: bool = Fa
             cfg_path = _rel_home(home, cfg_rel)
             fmt = spec["config_format"]
             if fmt == "mcpServers":
-                _write_json_mcp(cfg_path, python_exe, script_path, dry_run, director=name)
+                _write_json_mcp(cfg_path, python_exe, script_path, dry_run, director=name, state_dir=shared_state_str)
             elif fmt == "toml":
-                _write_codex_toml(cfg_path, python_exe, script_path, dry_run)
+                _write_codex_toml(cfg_path, python_exe, script_path, dry_run, state_dir=shared_state_str)
             elif fmt == "opencode":
-                _write_opencode_config(cfg_path, python_exe, script_path, dry_run, director=name)
+                _write_opencode_config(cfg_path, python_exe, script_path, dry_run, director=name, state_dir=shared_state_str)
             elif fmt == "zed":
-                _write_zed_config(cfg_path, python_exe, script_path, dry_run)
+                _write_zed_config(cfg_path, python_exe, script_path, dry_run, director=name, state_dir=shared_state_str)
             actions.append({"action": f"wrote {fmt} MCP config", "path": str(cfg_path)})
         elif not cfg_rel:
             actions.append({"action": "manual MCP setup needed", "path": str(master), "hint": spec["install_hint"]})
@@ -669,38 +914,37 @@ def verify_mcp(python_exe: str, test_script: str, timeout: float = 15.0) -> tupl
     env = os.environ.copy()
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUNBUFFERED"] = "1"
+    init = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "doctor", "version": "1"}},
+    }
+    list_req = {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
+    payload = json.dumps(init) + "\n" + json.dumps(list_req) + "\n"
     try:
-        proc = subprocess.Popen(
+        proc = subprocess.run(
             [python_exe, test_script],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            input=payload,
+            capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             env=env,
+            timeout=timeout,
+            check=False,
         )
-        assert proc.stdin and proc.stdout
-        init = {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "doctor", "version": "1"}},
-        }
-        list_req = {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
-        proc.stdin.write(json.dumps(init) + "\n" + json.dumps(list_req) + "\n")
-        proc.stdin.flush()
-        line1 = proc.stdout.readline()
-        line2 = proc.stdout.readline()
-        proc.stdin.close()
-        try:
-            proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-        if not line1 or not line2:
-            return False, "MCP server returned no response"
-        info = json.loads(line1)["result"]["serverInfo"]
-        tools = {t["name"] for t in json.loads(line2)["result"]["tools"]}
+    except subprocess.TimeoutExpired:
+        return False, f"MCP handshake timed out after {timeout}s"
+    except Exception as exc:
+        return False, f"MCP handshake failed: {exc}"
+    lines = [line for line in (proc.stdout or "").splitlines() if line.strip()]
+    if len(lines) < 2:
+        detail = (proc.stderr or "").strip()[-300:]
+        return False, "MCP server returned no response" + (f" (stderr: {detail})" if detail else "")
+    try:
+        info = json.loads(lines[0])["result"]["serverInfo"]
+        tools = {t["name"] for t in json.loads(lines[1])["result"]["tools"]}
         needed = {"babysitter_spawn", "babysitter_inbox", "babysitter_providers", "babysitter_update", "babysitter_model"}
         missing = needed - tools
         if missing:
@@ -716,10 +960,12 @@ def doctor(selected: list[str], home: Path, python_exe: str) -> int:
     print(f"Repo:   {REPO_ROOT}")
     master = _master_dir(home)
     check_script = str(master / "server" / "babysitter_mcp.py")
+    master_checked = False
     if master.is_dir():
         passed, msg = verify_mcp(python_exe, check_script)
         print(f"[{'OK' if passed else 'FAIL'}] master {master}: {msg}")
         ok = ok and passed
+        master_checked = True
     else:
         print(f"[info] master install not present at {master}")
 
@@ -734,12 +980,14 @@ def doctor(selected: list[str], home: Path, python_exe: str) -> int:
         if cfg_path:
             if not cfg_path.is_file():
                 problems.append(f"config missing: {cfg_path}")
-            elif spec["config_format"] == "mcpServers" or spec["config_format"] in ("opencode", "zed"):
+            elif spec["config_format"] in ("mcpServers", "opencode", "zed"):
                 data = _read_json(cfg_path)
                 if spec["config_format"] == "mcpServers" and "agent-babysitter" not in (data.get("mcpServers") or {}):
                     problems.append("agent-babysitter entry missing in mcpServers")
                 if spec["config_format"] == "opencode" and "agent-babysitter" not in (data.get("mcp") or {}):
                     problems.append("agent-babysitter entry missing in mcp")
+                if spec["config_format"] == "zed" and "agent-babysitter" not in (data.get("context_servers") or {}):
+                    problems.append("agent-babysitter entry missing in context_servers")
             elif spec["config_format"] == "toml":
                 if "mcp_servers.agent-babysitter" not in cfg_path.read_text(encoding="utf-8", errors="replace"):
                     problems.append("agent-babysitter entry missing in config.toml")
@@ -754,7 +1002,7 @@ def doctor(selected: list[str], home: Path, python_exe: str) -> int:
         else:
             note = " (skill + manual MCP)" if not cfg_path else ""
             print(f"[OK] {name}: configured at {dest}{note}")
-    if ok and master.is_dir():
+    if not master_checked and ok and master.is_dir():
         passed, msg = verify_mcp(python_exe, check_script)
         if not passed:
             ok = False

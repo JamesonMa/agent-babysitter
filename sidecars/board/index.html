@@ -91,14 +91,14 @@
     </div>
   </header>
 
-  <nav class="tabs" role="tablist">
-    <button class="tab" role="tab" data-tab="active" aria-selected="true" type="button">
+  <nav class="tabs" role="tablist" aria-label="Session views">
+    <button class="tab" role="tab" id="tab-active" data-tab="active" aria-controls="list" aria-selected="true" type="button">
       Active<span class="n" id="n-active"></span>
     </button>
-    <button class="tab" role="tab" data-tab="approvals" aria-selected="false" type="button">
+    <button class="tab" role="tab" id="tab-approvals" data-tab="approvals" aria-controls="list" aria-selected="false" type="button">
       Approvals<span class="n" id="n-approvals"></span>
     </button>
-    <button class="tab" role="tab" data-tab="recent" aria-selected="false" type="button">
+    <button class="tab" role="tab" id="tab-recent" data-tab="recent" aria-controls="list" aria-selected="false" type="button">
       Recent<span class="n" id="n-recent"></span>
     </button>
   </nav>
@@ -109,13 +109,13 @@
         <circle cx="11" cy="11" r="8"></circle>
         <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
       </svg>
-      <input class="search" id="search" type="search" placeholder="Filter by name, id, model or text… ( / )" autocomplete="off">
+      <input class="search" id="search" type="search" aria-label="Filter sessions" placeholder="Filter by name, id, model or text… ( / )" autocomplete="off">
       <button class="search-clear hidden" id="search-clear" type="button" aria-label="Clear filter">×</button>
     </div>
     <div class="provider-pills" id="provider-filters" role="group" aria-label="Filter by provider"></div>
   </div>
 
-  <main class="rows" id="list"></main>
+  <main class="rows" id="list" role="tabpanel" aria-labelledby="tab-active"></main>
   <div class="empty hidden" id="empty"></div>
 
   <section class="decisions-wrap hidden" id="decisions-wrap"></section>

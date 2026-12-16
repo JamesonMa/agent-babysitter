@@ -365,8 +365,15 @@ def detect_for_provider(
             config_hints.extend(cc)
             sources.append("~/.cc-switch/config.json")
 
-    # Env var model wins as the detected model when set.
-    for key in ("ANTHROPIC_MODEL", "OPENAI_MODEL", f"{provider.upper().replace('-', '_')}_MODEL"):
+    # Env var model wins as the detected model when set (provider's own keys only).
+    prefix = provider.upper().replace("-", "_")
+    if provider in ("claude", "claude-code"):
+        model_env_keys = ("ANTHROPIC_MODEL", "CLAUDE_CODE_MODEL")
+    elif provider in ("codex", "chatgpt"):
+        model_env_keys = ("OPENAI_MODEL", "CODEX_MODEL")
+    else:
+        model_env_keys = (f"{prefix}_MODEL", f"{prefix}_MODEL_NAME")
+    for key in model_env_keys:
         if env.get(key):
             detected_model = env[key]
             break
@@ -377,9 +384,14 @@ def detect_for_provider(
         backend = _NATIVE_BACKEND.get(provider, "unknown")
 
     if detected_model is None:
-        # Look for a model-looking hint in config strings.
+        # Look for a model-looking hint in config strings (never URLs/endpoints).
         for hint in all_hints:
-            if any(pat in hint.lower() for pat in ("deepseek", "minimax", "kimi", "glm-", "qwen", "gpt-", "claude", "gemini")):
+            lower = hint.lower()
+            if "://" in hint or lower.startswith(("http:", "https:", "api.", "www.")):
+                continue
+            if any(pat in lower for pat in ("deepseek", "minimax", "kimi", "glm-", "qwen", "gpt-", "claude", "gemini")):
+                if "/" in hint and not any(p in lower for p in ("deepseek/", "minimax/", "moonshot/", "zhipu/", "qwen/", "openai/", "anthropic/", "google/", "openrouter/")):
+                    continue
                 detected_model = hint.strip()
                 break
 
@@ -407,6 +419,36 @@ def merged_policy(policy: Mapping[str, Any] | None) -> dict[str, Any]:
             catalog[backend] = base
     merged["catalog"] = catalog
     return merged
+
+
+def validate_policy(policy: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Type-check a model policy mapping; raise ValueError on bad values."""
+    if policy is None:
+        return {}
+    if not isinstance(policy, Mapping):
+        raise ValueError("model_policy must be an object.")
+    clean = dict(policy)
+    for key in ("auto_route", "frontier_delegate"):
+        if key in clean and not isinstance(clean[key], bool):
+            raise ValueError(f"model_policy.{key} must be a boolean.")
+    for key in ("default_tier", "deepseek_model", "minimax_model", "frontier_model"):
+        if key in clean and (not isinstance(clean[key], str) or not clean[key].strip()):
+            raise ValueError(f"model_policy.{key} must be a non-empty string.")
+    if "default_tier" in clean and clean["default_tier"] not in TIERS:
+        raise ValueError(f"model_policy.default_tier must be one of {', '.join(TIERS)}.")
+    catalog = clean.get("catalog")
+    if catalog is not None:
+        if not isinstance(catalog, dict):
+            raise ValueError("model_policy.catalog must be an object.")
+        for backend, entries in catalog.items():
+            if not isinstance(entries, dict):
+                raise ValueError(f"model_policy.catalog.{backend} must be an object.")
+            for tier, model_id in entries.items():
+                if not isinstance(model_id, str) or not model_id.strip():
+                    raise ValueError(
+                        f"model_policy.catalog.{backend}.{tier} must be a non-empty string."
+                    )
+    return clean
 
 
 def resolve_model(

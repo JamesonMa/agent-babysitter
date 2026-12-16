@@ -1,6 +1,6 @@
 // Read-only view of the babysitter's on-disk state.
 // Never writes: the server owns these files.
-import { readFileSync } from 'node:fs'
+import { closeSync, fstatSync, openSync, readFileSync, readSync } from 'node:fs'
 import { join } from 'node:path'
 
 const TRANSIENT_FS_CODES = new Set(['EBUSY', 'EPERM', 'EACCES'])
@@ -26,6 +26,52 @@ function readJson(path, fallback) {
     }
   }
   return fallback
+}
+
+function isTextlessKind(kind) {
+  return [
+    'approval_paused', 'approval_granted', 'approval_denied', 'approval_granted_no_resume',
+    'mode_change_paused', 'mode_changed', 'mode_change_denied', 'model_switched',
+  ].includes(kind)
+}
+
+function eventText(ev) {
+  if (!ev || typeof ev !== 'object') return ''
+  if (typeof ev.text === 'string' && ev.text) return ev.text
+  const kind = ev.kind || 'event'
+  if (kind === 'approval_paused') return `approval ${ev.approval_id || ''} paused: ${ev.reason || ''}`
+  if (kind === 'approval_granted') return `approval ${ev.approval_id || ''} granted${ev.note ? ': ' + ev.note : ''}`
+  if (kind === 'approval_denied') return `approval ${ev.approval_id || ''} denied${ev.note ? ': ' + ev.note : ''}`
+  if (kind === 'approval_granted_no_resume') return `approval ${ev.approval_id || ''} granted (session already stopped)`
+  if (kind === 'mode_change_paused') return `mode change paused: ${ev.old_mode || ''} -> ${ev.mode || ''}`
+  if (kind === 'mode_changed') return `mode ${ev.from || ''} -> ${ev.to || ''}`
+  if (kind === 'mode_change_denied') return `mode change denied${ev.note ? ': ' + ev.note : ''}`
+  if (kind === 'model_switched') return `model ${ev.from || ''} -> ${ev.to || ''}`
+  if (kind === 'routing') return ev.routing || ''
+  return ''
+}
+
+function readTailText(path, maxBytes) {
+  try {
+    const fd = openSync(path, 'r')
+    try {
+      const size = fstatSync(fd).size
+      const start = Math.max(0, size - maxBytes)
+      const len = size - start
+      const buf = Buffer.alloc(len)
+      const read = len > 0 ? readSync(fd, buf, 0, len, start) : 0
+      let text = buf.subarray(0, read).toString('utf-8')
+      if (start > 0) {
+        const nl = text.indexOf('\n')
+        if (nl !== -1) text = text.slice(nl + 1)
+      }
+      return text
+    } finally {
+      closeSync(fd)
+    }
+  } catch {
+    return ''
+  }
 }
 
 function sessionRows(sessionsObj, logsDir) {
@@ -61,40 +107,37 @@ function sessionRows(sessionsObj, logsDir) {
 }
 
 function logTailText(logsDir, id) {
-  try {
-    const file = join(logsDir, `${id}.jsonl`)
-    const text = readFileSync(file, 'utf-8')
-    const lines = text.trim().split('\n')
-    for (let i = lines.length - 1; i >= 0; i--) {
-      try {
-        const ev = JSON.parse(lines[i])
-        if (ev && typeof ev.text === 'string' && ev.text) return ev.text.slice(0, 300)
-      } catch {
-        // skip unparseable line
-      }
+  const text = readTailText(join(logsDir, `${id}.jsonl`), 16384)
+  if (!text) return ''
+  const lines = text.trim().split('\n')
+  for (let i = lines.length - 1; i >= 0; i--) {
+    try {
+      const ev = JSON.parse(lines[i])
+      const txt = eventText(ev)
+      if (txt) return txt.slice(0, 300)
+    } catch {
+      // skip unparseable line
     }
-  } catch {
-    // no log yet
   }
   return ''
 }
 
 export function readLogLines(stateDir, sessionId, tail = 60) {
   const lines = []
-  try {
-    const text = readFileSync(join(stateDir, 'logs', `${sessionId}.jsonl`), 'utf-8')
-    for (const raw of text.split('\n')) {
-      if (!raw.trim()) continue
-      try {
-        const ev = JSON.parse(raw)
-        if (!ev || typeof ev.text !== 'string' || !ev.text) continue
-        lines.push({ ts: ev.ts || '', kind: ev.kind || 'event', text: ev.text })
-      } catch {
-        // skip unparseable line
-      }
+  const text = readTailText(join(stateDir, 'logs', `${sessionId}.jsonl`), 262144)
+  if (!text) return []
+  for (const raw of text.split('\n')) {
+    if (!raw.trim()) continue
+    try {
+      const ev = JSON.parse(raw)
+      if (!ev || typeof ev !== 'object') continue
+      const kind = ev.kind || 'event'
+      const txt = eventText(ev)
+      if (!txt) continue
+      lines.push({ ts: ev.ts || '', kind, text: txt })
+    } catch {
+      // skip unparseable line
     }
-  } catch {
-    return []
   }
   if (tail <= 0) return []
   return lines.slice(-tail)
@@ -176,7 +219,8 @@ export async function readState(stateDir) {
     update: updateDoc && typeof updateDoc === 'object' ? updateDoc : null,
     version: readVersion(stateDir),
     activeSlots: counts.running || 0,
-    maxConcurrent: Number(config.max_concurrent || 16),
+    maxConcurrent: Number.isFinite(Number(config.max_concurrent)) && Number(config.max_concurrent) > 0
+      ? Number(config.max_concurrent) : 16,
     fetchedAt: Date.now(),
     error: null,
   }

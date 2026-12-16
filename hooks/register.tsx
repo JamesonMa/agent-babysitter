@@ -91,10 +91,10 @@ const callTool = async (
 ): Promise<Record<string, any>> => {
   const target = server ?? SERVER_FALLBACK
   const result = await $.mcp.call(target, tool, args)
-  if (result.isError) {
-    throw new Error(`babysitter ${tool} failed`)
-  }
   const text = result.content.find(block => block.type === 'text')?.text ?? '{}'
+  if (result.isError) {
+    throw new Error(text || `babysitter ${tool} failed`)
+  }
   return JSON.parse(text) as Record<string, any>
 }
 
@@ -104,7 +104,8 @@ const poll = async ($: EngineInterface): Promise<void> => {
       callTool($, 'babysitter_status', { limit: 100 }),
       callTool($, 'babysitter_approvals', { status: 'pending' }),
     ])
-    await update($, panel, () => ({
+    await update($, panel, previous => ({
+      ...previous,
       sessions: (status.sessions ?? []) as PanelSession[],
       approvals: (approvals.approvals ?? []) as PanelApproval[],
       counts: (status.counts ?? {}) as Record<string, number>,
@@ -112,6 +113,7 @@ const poll = async ($: EngineInterface): Promise<void> => {
       maxConcurrent: status.max_concurrent ?? 16,
       connected: true,
       error: null,
+      actionError: previous.actionError ?? null,
       fetchedAt: Date.now(),
     }))
   } catch (err) {
@@ -136,18 +138,24 @@ const decide = async (
   } catch (err) {
     await update($, panel, previous => ({
       ...previous,
-      error: err instanceof Error ? err.message : String(err),
+      actionError: err instanceof Error ? err.message : String(err),
     }))
+    return
   }
+  await update($, panel, previous => ({ ...previous, actionError: null }))
   await poll($)
 }
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
-    await $.command.register({
-      name: COMMAND,
-      description: 'Show the background agent sessions and any pending approvals',
-    })
+    try {
+      await $.command.register({
+        name: COMMAND,
+        description: 'Show the background agent sessions and any pending approvals',
+      })
+    } catch {
+      // A refused command name must not abort hook setup.
+    }
 
     try {
       const connected = await $.mcp.connect(SERVER_KEY)
@@ -165,7 +173,10 @@ export const register: Register = on => {
   })
 
   on('command.run', { command: COMMAND }, async $ => {
-    await $.ui.open({ id: PANE, title: 'Background agents', focus: true })
+    const opened = await $.ui.open({ id: PANE, title: 'Background agents', focus: true })
+    if (opened && opened.isPlaced === false) {
+      return { text: `Could not open Background agents panel: ${opened.reason ?? 'unavailable'}` }
+    }
     return { text: 'Background agents panel opened.' }
   })
 
@@ -231,6 +242,7 @@ export const register: Register = on => {
         <Text dimColor>
           {countsLine(state)} · slots {state.activeSlots}/{state.maxConcurrent}
         </Text>
+        {state.actionError ? <Text>{state.actionError}</Text> : null}
 
         {live.length === 0 && pending.length === 0 && (
           <Text dimColor>No background sessions yet.</Text>

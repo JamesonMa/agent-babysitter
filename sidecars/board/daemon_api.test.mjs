@@ -2,10 +2,21 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as api from './daemon_api.mjs'
+const _tmpDirs = []
+function mkTmp(prefix) {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  _tmpDirs.push(dir)
+  return dir
+}
+process.on('exit', () => {
+  for (const dir of _tmpDirs) {
+    try { rmSync(dir, { recursive: true, force: true }) } catch {}
+  }
+})
 
 async function fakeDaemon(reply, status = 200) {
   const calls = []
@@ -34,7 +45,7 @@ test('postJson sends the bearer token and returns the response', async () => {
 
 test('userAction posts to /user/<action> on the daemon in daemon.json', async () => {
   const d = await fakeDaemon(() => ({ ok: true, data: { summary: 'Stopped 1 session' } }))
-  const dir = mkdtempSync(join(tmpdir(), 'baby-api-'))
+  const dir = mkTmp('baby-api-')
   writeFileSync(join(dir, 'daemon.json'), JSON.stringify({ port: d.port, token: 'secret', pid: 1 }))
 
   const out = await api.userAction(dir, 'stop', { session_id: 'ses_x' })
@@ -47,7 +58,7 @@ test('userAction posts to /user/<action> on the daemon in daemon.json', async ()
 })
 
 test('userAction explains a missing daemon', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'baby-api-'))
+  const dir = mkTmp('baby-api-')
   await assert.rejects(() => api.userAction(dir, 'stop', { session_id: 'x' }), /daemon/i)
 })
 

@@ -38,6 +38,13 @@ Fire-and-forget multi-agent orchestrator for real coding-agent CLIs. Spawn headl
 | `babysitter_model` | Explain detection (`detect`), routing (`resolve`), or policy (`policy`). |
 | `babysitter_update` | GitHub updates: `check`, `apply`, `status`. |
 
+## Security notes
+
+- Model-path (`/rpc`) `babysitter_config` refuses policy/allow-list/custom-provider/update-repo mutations; those require the user path (panel `/user/config`) or editing `state/config.json`.
+- Model-path `babysitter_logs external_log_path` is restricted to known agent session stores and bounded tails.
+- Risky-action approvals are a workflow/user gate: the director is instructed to ask the user and call `babysitter_decide`, but a prompt-injected model is not a hard security boundary. Cross-director decisions are blocked (`scope: "all"` cannot decide another director's approval); for untrusted workloads review in the panel.
+- Windows `.cmd`/`.bat` npm shims are resolved directly to their node script/executable — never executed through `cmd.exe`.
+
 ## Supported providers (27 real CLIs + mock)
 
 Every provider in `server/providers.py` was matched against a real npm/PyPI package or documented installer, plus its actual headless command/flags. Each provider entry carries a `models` block: `{backend, tiers: {cheap, standard, frontier}, known: [...], detected_model, frontier: {owner, delegate_model}}`.
@@ -84,10 +91,11 @@ Install the director side into both agents (only writes configs/skills, no CLI p
 python scripts/install_agents.py --agent claude --agent codex
 ```
 
-Each generated MCP config carries its own `BABYSITTER_DIRECTOR`:
+Each generated MCP config carries its own `BABYSITTER_DIRECTOR` **and the same shared `BABYSITTER_STATE_DIR`** (`~/.agent-babysitter/state`), so every installed tree and the board use one daemon/session store even when the master copy isn't installed:
 
-- Claude Code `~/.claude/skills/agent-babysitter/.mcp.json` → `BABYSITTER_DIRECTOR=claude`
-- Codex `~/.codex/config.toml` → `BABYSITTER_DIRECTOR = "codex"`
+- Claude Code `~/.claude/skills/agent-babysitter/.mcp.json` → `BABYSITTER_DIRECTOR=claude`, `BABYSITTER_STATE_DIR=~/.agent-babysitter/state`
+- Codex `~/.codex/config.toml` → `BABYSITTER_DIRECTOR = "codex"`, `BABYSITTER_STATE_DIR = "~/.agent-babysitter/state"`
+- Installed plugin trees with no `.git` default to the same shared state dir even when launched without env (board sidecar included); a development checkout keeps `<repo>/state`.
 
 Both talk to the same local daemon, but their workers are isolated:
 
@@ -116,9 +124,9 @@ The daemon resolves each provider's real backend by reading env vars (`ANTHROPIC
 | --- | --- | --- |
 | deepseek | `deepseek-flash` | director itself (or `m4` if delegated) |
 | minimax | `m3.1-flash` | director itself (or `m4` if delegated) |
-| anthropic | `haiku` / `sonnet` | `opus` only if delegated |
-| openai | `gpt-5-mini` / `gpt-5` | `o3` only if delegated |
-| moonshot | `kimi-flash` / `kimi-k2` | `kimi-k2-thinking` |
+| anthropic | `haiku` / `sonnet` | director itself (or `m4` if delegated; explicit `opus` works) |
+| openai | `gpt-5-mini` / `gpt-5` | director itself (or `m4` if delegated; explicit `o3` works) |
+| moonshot | `kimi-flash` / `kimi-k2` | director itself (or `m4` if delegated; explicit `kimi-k2-thinking` works) |
 | others | catalog defaults | director / `m4` |
 
 Override with `babysitter_config` → `model_policy`:
@@ -146,6 +154,10 @@ Override with `babysitter_config` → `model_policy`:
 ```bash
 # Windows
 .\scripts\install.ps1
+# If Windows blocks unsigned local scripts:
+powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
+# Or invoke the cross-platform entry directly:
+python scripts\install_agents.py
 
 # macOS / Linux
 bash ./scripts/install.sh
@@ -195,7 +207,12 @@ It copies the plugin to `~/.agent-babysitter` (plus the legacy per-agent trees f
     "agent-babysitter": {
       "command": "python",
       "args": ["/absolute/path/to/agent-babysitter/server/babysitter_mcp.py"],
-      "env": {"PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1"}
+      "env": {
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUNBUFFERED": "1",
+        "BABYSITTER_DIRECTOR": "claude",
+        "BABYSITTER_STATE_DIR": "C:/Users/you/.agent-babysitter/state"
+      }
     }
   }
 }
@@ -212,7 +229,7 @@ python server/updater.py status
 From MCP: `babysitter_update` (`action: "check" | "apply" | "status"`, optional `channel: "stable" | "beta"`, `force`, `version`).
 
 - Checks GitHub Releases (`JamesonMa/agent-babysitter` by default; override via `repo` arg or config `update_repo`/`BABYSITTER_UPDATE_REPO`); falls back to git tags when the API is unreachable.
-- Downloads the release zip, verifies `sha256` digest when the release publishes one, validates `server/daemon.py` + `VERSION`, swaps atomically while preserving `state/`, `.git/`, `node_modules/`, and restores the old tree on any failure.
+- Downloads the release zip, **requires a published `sha256:` digest** (fails closed when missing/unsupported), validates `server/daemon.py` + `VERSION` matching the release, swaps atomically while preserving `state/`, `.git/`, `node_modules/`, `.claude/`, `.env*`, and restores the old tree on any failure. `apply` is a user action (Background Agents panel or CLI), never accepted unconfirmed from the model path; `repo` is pinned to the configured repo.
 - Never downgrades silently; `--force` allows reinstall; `version` pins a target.
 - On success the daemon stops cleanly after the response and the next tool call starts the updated code. Update check results are cached in `state/update_status.json` and shown as a banner in the board.
 
@@ -239,10 +256,10 @@ Or launch-command override per provider: set `BABYSITTER_CLI_<PROVIDER>` (e.g. `
 
 ## Background Agents board
 
-`sidecars/board/` — light/dark self-contained theme system, provider color map (25 providers), status-tinted cards, resting-state contrast, update banner, theme toggle, dynamic mode/install legend, keyboard shortcuts, live logs, approve/deny/stop/send/set-mode.
+`sidecars/board/` — light/dark self-contained theme system, provider color map (all providers), status-tinted cards, resting-state contrast, update banner, theme toggle, dynamic mode/install legend, keyboard shortcuts, live logs, approve/deny/stop/send/set-mode.
 
 ```bash
-node --test sidecars/board/state.test.mjs sidecars/board/daemon_api.test.mjs
+node --test sidecars/board/state.test.mjs sidecars/board/daemon_api.test.mjs sidecars/board/board_v2.test.mjs
 ```
 
 ## Repository layout
@@ -256,7 +273,7 @@ server/
   daemon.py                     loopback daemon + /user/* actions
   manager.py                    async pool, non-blocking inbox, routing, webhook
   models.py                     backend detection + cost-aware model policy
-  providers.py                  declarative registry for 25 providers
+  providers.py                  declarative registry for 27 real CLIs + mock
   updater.py                    GitHub auto-updater (check/apply/status)
   policy.py                     risky-action approval rules
 sidecars/board/                 Background Agents sidecar UI
@@ -272,5 +289,5 @@ tests/                          Python + Node test suites
 ```bash
 python tests/test_babysitter.py
 python tests/test_v2.py
-node --test sidecars/board/state.test.mjs sidecars/board/daemon_api.test.mjs
+node --test sidecars/board/state.test.mjs sidecars/board/daemon_api.test.mjs sidecars/board/board_v2.test.mjs
 ```

@@ -1,13 +1,24 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, writeFileSync, mkdirSync } from 'node:fs'
+import { mkdtempSync, writeFileSync, mkdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { readState } from './state.mjs'
 import * as stateModule from './state.mjs'
+const _tmpDirs = []
+function mkTmp(prefix) {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  _tmpDirs.push(dir)
+  return dir
+}
+process.on('exit', () => {
+  for (const dir of _tmpDirs) {
+    try { rmSync(dir, { recursive: true, force: true }) } catch {}
+  }
+})
 
 test('reads sessions and approvals', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'baby-'))
+  const dir = mkTmp('baby-')
   mkdirSync(join(dir, 'logs'))
   writeFileSync(join(dir, 'sessions.json'), JSON.stringify({
     ses_a: { id: 'ses_a', name: 'alpha', provider: 'claude', status: 'running',
@@ -28,7 +39,7 @@ test('reads sessions and approvals', async () => {
 })
 
 test('unicode names survive', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'baby-'))
+  const dir = mkTmp('baby-')
   writeFileSync(join(dir, 'sessions.json'), JSON.stringify({
     ses_u: { id: 'ses_u', name: '分析器 🚀', provider: 'mock', status: 'completed' },
   }))
@@ -36,14 +47,14 @@ test('unicode names survive', async () => {
 })
 
 test('missing and corrupt files give an empty board', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'baby-'))
+  const dir = mkTmp('baby-')
   assert.deepEqual((await readState(dir)).sessions, [])
   writeFileSync(join(dir, 'sessions.json'), '{not json')
   assert.deepEqual((await readState(dir)).sessions, [])
 })
 
 test('last message falls back to the log tail', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'baby-'))
+  const dir = mkTmp('baby-')
   mkdirSync(join(dir, 'logs'))
   writeFileSync(join(dir, 'sessions.json'), JSON.stringify({
     ses_b: { id: 'ses_b', name: 'beta', provider: 'mock', status: 'completed', last_message: '' },
@@ -54,7 +65,7 @@ test('last message falls back to the log tail', async () => {
 })
 
 test('session mode is exposed to the board', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'baby-'))
+  const dir = mkTmp('baby-')
   writeFileSync(join(dir, 'sessions.json'), JSON.stringify({
     ses_m: { id: 'ses_m', provider: 'claude', status: 'running', mode: 'plan' },
   }))
@@ -62,7 +73,7 @@ test('session mode is exposed to the board', async () => {
 })
 
 test('log tail returns the last text events', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'baby-'))
+  const dir = mkTmp('baby-')
   mkdirSync(join(dir, 'logs'))
   const lines = [
     { ts: '1', kind: 'prompt', text: 'hello' },
@@ -79,7 +90,7 @@ test('log tail returns the last text events', async () => {
 })
 
 test('a zero log tail returns nothing', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'baby-'))
+  const dir = mkTmp('baby-')
   mkdirSync(join(dir, 'logs'))
   writeFileSync(join(dir, 'logs', 'ses_z.jsonl'),
     JSON.stringify({ ts: '1', kind: 'assistant', text: 'only line' }) + '\n')
@@ -87,7 +98,7 @@ test('a zero log tail returns nothing', async () => {
 })
 
 test('exposes decidedAt and note on approvals', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'baby-'))
+  const dir = mkTmp('baby-')
   writeFileSync(join(dir, 'approvals.json'), JSON.stringify({
     apr_d: {
       approval_id: 'apr_d', session_id: 'ses_d', status: 'approved',
@@ -102,7 +113,7 @@ test('exposes decidedAt and note on approvals', async () => {
 })
 
 test('reconciles waiting_approval sessions whose approval is already decided', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'baby-'))
+  const dir = mkTmp('baby-')
   writeFileSync(join(dir, 'sessions.json'), JSON.stringify({
     ses_1: {
       id: 'ses_1', provider: 'mock', status: 'waiting_approval',

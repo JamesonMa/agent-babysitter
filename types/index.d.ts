@@ -43,6 +43,7 @@ export type PanelState = {
   maxConcurrent: number
   connected: boolean
   error: string | null
+  actionError?: string | null
   fetchedAt: number
 }
 

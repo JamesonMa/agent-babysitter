@@ -90,12 +90,18 @@ _DESTRUCTIVE_VERBS = re.compile(
 )
 
 _SYSTEM_PATHS = re.compile(
-    r"(?:[a-zA-Z]:\\(?:Windows|Program Files(?:\s*\(x86\))?|ProgramData|System32)|"
-    r"(?:^|\s)/(?:etc|usr|bin|sbin|boot|sys|proc|dev)/)",
+    r"(?:[a-zA-Z]:[\\/](?:Windows|Program Files(?:\s*\(x86\))?|ProgramData|System32)|"
+    r"(?:^|\s)/(?:etc|usr|bin|sbin|boot|sys|proc|dev)/|"
+    r"\\\\[^\s\\/]+[\\/][^\s\\/]+)",
     re.IGNORECASE,
 )
 
-_ABS_WIN_PATH = re.compile(r"([a-zA-Z]:\\[^\s\"'`;|&]+)")
+_ABS_WIN_PATH = re.compile(r"([a-zA-Z]:[\\/][^\s\"'`;|&]+|\\\\[^\s\"'`;|&]+)")
+_QUOTED_WIN_PATH = re.compile(r'"([a-zA-Z]:[\\/][^"]+)"')
+_PS_PROVIDER_PATH = re.compile(
+    r"((?:HKLM|HKCU|HKCR|HKU|HKCC|Registry|Cert|Env|Variable):[\\/][^\s\"'`;|&]+)",
+    re.IGNORECASE,
+)
 _ABS_POSIX_PATH = re.compile(r"(?:^|\s)(/(?:[^\s\"'`;|&]+))")
 
 
@@ -174,7 +180,8 @@ def evaluate(
             )
         if cwd:
             cwd_path = Path(cwd)
-            for match in _ABS_WIN_PATH.findall(text):
+            candidates = list(_ABS_WIN_PATH.findall(text)) + list(_QUOTED_WIN_PATH.findall(text)) + list(_PS_PROVIDER_PATH.findall(text))
+            for match in candidates:
                 if not _is_within_cwd(match, cwd_path):
                     return PolicyDecision(
                         action="pause",

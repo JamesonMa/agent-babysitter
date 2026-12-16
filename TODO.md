@@ -20,10 +20,10 @@ Legend: `[x]` shipped & tested, `[~]` partially shipped, `[ ]` deferred.
 
 ## 2. Every coding agent as a worker — DONE (experimental adapters flagged)
 - [x] Declarative `ProviderSpec` registry (28 entries incl. mock): 27 real CLIs + mock, verified against npm/PyPI packages and installed `--help`/docs. ChatGPT fused into `codex` alias; Oh My Pi (`omp`) split from Pi (`pi`); Antigravity binary is `agy`; added CodeBuddy, Qoder CLI, Kilo Code, Grok CLI, MiMo Code; removed GUI-only Windsurf/Zed workers.
-- [x] Aliases (`oh-my-pi`→`pi`, `kimi-code`→`kimi`, `cursor-cli`→`cursor`, `github-copilot`→`copilot`, ...).
+- [x] Aliases (`oh-my-pi`→`omp`, `kimi-code`→`kimi`, `cursor-cli`→`cursor`, `github-copilot`→`copilot`, ...).
 - [x] `babysitter_providers` tool: installed/CLI/version/capabilities/modes/install hints/detected backend.
 - [x] Requested P0 agents: Claude Code, Codex, OpenCode, Kimi Code, ChatGPT, MiniMax Code, Pi/Oh My Pi/Pi Code, Hermes, OpenClaw, GitHub Copilot CLI, Cursor CLI, Antigravity.
-- [x] Broad P1 sweep: Gemini, Qwen, Aider, Crush, Goose, Amp, Droid, Cline, Continue, Windsurf, Zed, OpenHands.
+- [x] Broad P1 sweep: Gemini, Qwen, Aider, Crush, Goose, Amp, Droid, Cline, Continue, OpenHands.
 - [x] Generic `custom_providers` config + `BABYSITTER_CLI_<PROVIDER>` launch override.
 - [x] Stream fixtures + per-provider parsers (claude/codex/opencode/gemini/cursor/copilot/kimi/...), discovery across stores, mode refusal contract.
 - [~] Verified adapters: `claude`, `codex`, `opencode`, `mock` plus docs/help-checked flags for Kimi, MiniMax (`mcode`), Pi, Oh My Pi, Hermes, OpenClaw, Copilot CLI, Gemini, Qwen, Cline, Continue, Crush, Aider, OpenHands. Less-certain adapters (`cursor`, `agy`, `qoder`, `codebuddy`, `kilo`, `goose`, `amp`, `droid`, `grok`, `mimo`) stay marked `experimental`.
@@ -58,8 +58,8 @@ Legend: `[x]` shipped & tested, `[~]` partially shipped, `[ ]` deferred.
 
 ## 6. Testing — DONE
 - [x] `tests/test_babysitter.py` — 37 tests (policy, modes, daemon, MCP e2e).
-- [x] `tests/test_v2.py` — 69 tests (routing, providers, updater, inbox/webhook, stress 120 tasks, installer all agents/doctor, board assets/contrast).
-- [x] Node tests — 17 tests (`state.test.mjs`, `daemon_api.test.mjs`, `board_v2.test.mjs`).
+- [x] `tests/test_v2.py` — 90 tests (routing, providers, updater, inbox/webhook, stress 120 tasks, installer all agents/doctor, board assets/contrast).
+- [x] Node tests — 19 tests (`state.test.mjs`, `daemon_api.test.mjs`, `board_v2.test.mjs`).
 - [x] Repeated full runs green; compile/syntax checks green.
 - [x] Real browser verification of the board via headless Chrome (light/dark at-rest computed styles, screenshots, theme persistence, keyboard nav, approve, update install, logs, legend, search).
 
@@ -68,3 +68,12 @@ Legend: `[x]` shipped & tested, `[~]` partially shipped, `[ ]` deferred.
 - [x] Sessions tagged with `director`; status/inbox/approvals/logs/send/set_mode/switch_model/stop/wait scoped to caller by default, `scope: "all"` for cross-director view/actions.
 - [x] `director_defaults` config (`tier`, `cwd`, `default_mode`, `max_concurrent` per-director slot cap).
 - [x] Board shows director badge; tests cover two MCP clients (claude + codex) on one daemon.
+
+## 8. Security & review hardening — DONE
+- Shared state dir `~/.agent-babysitter/state` (installer env + path defaults in server/board); installer writes `python.json` for sidecar.
+- Updater: tar/zip link rejection, required SHA-256 digest, user-only apply, pinned repo, target-version selection + archive VERSION verification, preserves `.claude`/`.env`.
+- Windows shims resolved directly to node/exe (no `cmd.exe`), process-tree kill.
+- Model-path config/custom-provider/policy/update mutations refused; cross-director approvals blocked (`scope:all` cannot decide).
+- External logs restricted to session stores with bounded tail; daemon wait/update timeouts fixed; idle-exit protects active work; malformed JSON handled; POSIX token perms tightened.
+- Installer: BOM/JSONC-safe merges, refuses invalid config overwrite, Codex TOML structural replace + validation, all 27 providers accepted, Gemini/Antigravity auto-detect fixed, Zed env + doctor, verify_mcp timeout, no `.ppt` copy, state migration.
+- Board: audit log events rendered, responsive row header, spawn-error handled in sidecar, hidden-approval shortcut bug fixed, action error persists, mode select reverts on failure, history badge colors, legend modes/key, contrast AA, host theme payload, ARIA tabs.

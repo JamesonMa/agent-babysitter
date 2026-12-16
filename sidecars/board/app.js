@@ -68,8 +68,10 @@ const state = {
   counts: {},
   activeSlots: 0,
   maxConcurrent: 16,
-  connected: true,
+  connected: false,
   error: null,
+  actionError: null,
+  logErrors: new Map(),
   logs: new Map(),              // session id -> [{ts, kind, text}]
 }
 
@@ -180,6 +182,7 @@ function applyDensity(val) {
   if (btn) {
     const tip = mode === 'compact' ? 'Switch to comfortable density' : 'Switch to compact density'
     if (btn.title !== tip) btn.title = tip
+    if (btn.getAttribute('aria-label') !== tip) btn.setAttribute('aria-label', tip)
   }
 }
 
@@ -196,9 +199,24 @@ window.addEventListener('DOMContentLoaded', () => {
   applyDensity(readStoredDensity())
 })
 window.addEventListener('message', ev => {
-  if (ev.data && ev.data.type === 'theme-change') {
-    if (ev.data.theme === 'light' || ev.data.theme === 'dark') writeStoredTheme(ev.data.theme)
-    applyTheme(readStoredTheme())
+  if (ev.source && window.parent && ev.source !== window.parent) return
+  if (!ev.data || ev.data.type !== 'theme-change') return
+  if (ev.data.theme === 'light' || ev.data.theme === 'dark') {
+    writeStoredTheme(ev.data.theme)
+    applyTheme(ev.data.theme)
+    return
+  }
+  const vars = (ev.data.payload && ev.data.payload.cssVariables) || ev.data.cssVariables
+  if (!readStoredTheme() && vars && typeof vars['--background'] === 'string') {
+    const hex = String(vars['--background']).trim().match(/^#([0-9a-f]{6})$/i)
+    if (hex) {
+      const n = parseInt(hex[1], 16)
+      const r = (n >> 16) & 255
+      const g = (n >> 8) & 255
+      const b = n & 255
+      const lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255
+      applyTheme(lum < 0.5 ? 'dark' : 'light')
+    }
   }
 })
 if (window.matchMedia) {
@@ -357,15 +375,16 @@ async function act(payload, successText) {
     const summary = res.data && res.data.summary
     toast(summary || successText, 'good')
     state.error = null
+    state.actionError = null
     return res.data || {}
   } catch (err) {
     if (/already '(approved|denied)'/i.test(err.message || '')) {
       toast('Already decided — refreshing', 'good')
-      state.error = null
+      state.actionError = null
       await refresh()
       return null
     }
-    state.error = 'Action failed: ' + err.message
+    state.actionError = 'Action failed: ' + err.message
     toast('Failed: ' + err.message, 'bad')
     render()
     return null
@@ -464,7 +483,17 @@ async function setMode(s, mode) {
     return
   }
   const data = await act({ action: 'set_mode', session_id: s.id, mode }, label(s) + ' → ' + mode)
-  if (data) await refresh()
+  if (data) {
+    await refresh()
+  } else {
+    const sel = document.querySelector('.mode[data-id="' + s.id + '"]')
+    const actual = modeOf(s) || ''
+    if (sel) {
+      sel.value = actual
+      sel.dataset.mode = actual
+    }
+    render()
+  }
 }
 
 async function installUpdate() {
@@ -475,7 +504,6 @@ async function installUpdate() {
   const data = await act({ action: 'update_apply', channel }, 'Update installed')
   state.updating = false
   if (data) {
-    toast(data.summary || 'Update installed — daemon restarting', 'good')
     state.update = null
   }
   render()
@@ -498,13 +526,17 @@ function lineEl(line) {
     tag = 'RESULT'
   } else if (line.kind === 'assistant') {
     tag = 'AGENT'
-  } else if (line.kind === 'approval_granted' || line.kind === 'approval_paused') {
+  } else if (
+    line.kind === 'approval_granted' || line.kind === 'approval_paused' ||
+    line.kind === 'approval_denied' || line.kind === 'mode_change_paused' ||
+    line.kind === 'mode_changed' || line.kind === 'mode_change_denied'
+  ) {
     tag = 'GATE'
   }
 
   const row = el('div', cls)
   row.append(el('span', 'line-tag', tag))
-  const text = (line.ts ? '[' + shortTime(line.ts) + '] ' : '') + line.text
+  const text = (line.ts ? '[' + shortTime(line.ts) + '] ' : '') + (line.text || '')
   row.append(el('span', 'line-text', text))
   return row
 }
@@ -545,8 +577,9 @@ function patchModeSelect(select, s) {
   if (select.title !== '') select.title = ''
   const current = modeOf(s) || ''
   if (select.dataset.mode !== current) select.dataset.mode = current
-  if (document.activeElement !== select && select.value !== current) {
+  if (select.value !== current && (document.activeElement !== select || select.dataset.revert === '1')) {
     select.value = current
+    select.dataset.revert = ''
   }
 }
 
@@ -618,8 +651,8 @@ function populateActions(actions, getSession) {
     input.setAttribute('aria-label', 'Prompt for ' + label(s))
     input.oninput = () => { state.draft = input.value }
     input.onkeydown = ev => {
-      if (ev.key === 'Enter') sendPrompt(getSession(), input.value)
-      if (ev.key === 'Escape') { state.prompting = null; state.draft = ''; render() }
+      if (ev.key === 'Enter') { ev.preventDefault(); ev.stopPropagation(); sendPrompt(getSession(), input.value) }
+      if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); state.prompting = null; state.draft = ''; render() }
     }
     const sendBtn = button(state.sendingPrompt ? 'Sending…' : 'Send', 'primary', () => sendPrompt(getSession(), input.value))
     sendBtn.disabled = state.sendingPrompt
@@ -639,7 +672,17 @@ function lineKey(line) {
   return (line.ts || '') + '\0' + (line.kind || '') + '\0' + (line.text || '')
 }
 
-function patchLogs(out, countSpan, lines) {
+function patchLogs(out, countSpan, lines, logError) {
+  if (logError && lines === undefined) {
+    setText(countSpan, 'logs unavailable')
+    const tag = 'error:' + logError
+    if (out._placeholder !== tag) {
+      out._placeholder = tag
+      out._lastKeys = null
+      out.replaceChildren(lineEl({ kind: 'error', text: 'Could not load logs: ' + logError }))
+    }
+    return
+  }
   if (lines === undefined) {
     setText(countSpan, 'logs')
     if (out._placeholder !== 'loading') {
@@ -790,7 +833,7 @@ function patchDrawer(row, s) {
   setText(d.turnsSpan, 'turns: ' + s.turns + (s.exitCode !== null ? ' · exit ' + s.exitCode : ''))
   setText(d.modeNote, 'next turn: ' + flagFor(s))
 
-  patchLogs(d.out, d.countSpan, state.logs.get(s.id))
+  patchLogs(d.out, d.countSpan, state.logs.get(s.id), state.logErrors.get(s.id))
 
   const actionsSig = `${isActive(s)}|${state.prompting === s.id}|${state.sendingPrompt}`
   if (d.actionsSig !== actionsSig) {
@@ -831,6 +874,7 @@ function createRow(s) {
   toggle.append(preview)
 
   const modeSelect = el('select', 'mode')
+  modeSelect.dataset.id = s.id
   modeSelect.onchange = () => setMode(row._session, modeSelect.value)
 
   head.append(toggle, modeSelect)
@@ -936,7 +980,8 @@ function renderTelemetry(c, pending) {
 
   const kpis = $('#kpis')
   const items = [
-    { key: 'running', count: c.running + c.queued, label: 'running', tab: 'active', cls: 'running' },
+    { key: 'running', count: c.running, label: 'running', tab: 'active', cls: 'running' },
+    { key: 'queued', count: c.queued, label: 'queued', tab: 'active', cls: '' },
     { key: 'approval', count: pending, label: 'approvals', tab: 'approvals', cls: pending ? 'approval' : '' },
     { key: 'done', count: c.completed, label: 'done', tab: 'recent', cls: 'done' },
     { key: 'failed', count: c.failed, label: 'failed', tab: 'recent', cls: c.failed ? 'failed' : '' },
@@ -1040,7 +1085,9 @@ function renderDecisionsHistory() {
     const top = el('div', 'decision-top')
     const badge = el('span', 'decision-badge ' + a.status, a.status)
     top.append(badge)
-    top.append(el('span', 'provider-badge', a.provider || 'agent'))
+    const prov = el('span', 'provider-badge', a.provider || 'agent')
+    if (a.provider) prov.dataset.provider = a.provider
+    top.append(prov)
     const ts = a.decidedAt || a.createdAt
     const ageEl = el('span', 'row-meta', ageText(ts))
     ageNodes.push({ el: ageEl, ts })
@@ -1060,7 +1107,7 @@ function renderLegend() {
   const container = $('#legend-body')
   if (!container) return
   const cat = catalog()
-  const key = cat.map(p => `${p.name}:${(p.modes || []).join(',')}:${JSON.stringify(p.mode_flags || {})}:${JSON.stringify((p.models || {}).tiers || {})}:${((p.models || {}).known || []).join(',')}`).join('|')
+  const key = JSON.stringify(cat)
   if (container._key === key) return
   container._key = key
   const nodes = cat.filter(p => p.name !== 'mock').map(spec => {
@@ -1075,7 +1122,10 @@ function renderLegend() {
     table.append(thead)
     const tbody = document.createElement('tbody')
     const flagsFor = spec.mode_flags || {}
-    for (const mode of MODES) {
+    const legendModes = Array.isArray(spec.modes) && spec.modes.length
+      ? spec.modes
+      : Object.keys(flagsFor).length ? Object.keys(flagsFor) : MODES
+    for (const mode of legendModes) {
       if (flagsFor[mode] === undefined) continue
       const tr = document.createElement('tr')
       tr.append(el('td', '', mode))
@@ -1188,6 +1238,7 @@ function render() {
     if (tab.getAttribute('aria-selected') !== selected) {
       tab.setAttribute('aria-selected', selected)
     }
+    tab.tabIndex = tab.dataset.tab === state.tab ? 0 : -1
   }
 
   $('#search-clear').classList.toggle('hidden', !state.query)
@@ -1197,8 +1248,9 @@ function render() {
   renderDecisionsHistory()
 
   const error = $('#error')
-  if (state.error) {
-    setText($('#error-text'), state.error)
+  const shownError = state.actionError || state.error
+  if (shownError) {
+    setText($('#error-text'), shownError)
     error.classList.remove('hidden')
   } else {
     error.classList.add('hidden')
@@ -1233,8 +1285,9 @@ async function loadLogs(id) {
   try {
     const data = await getJson('/api/logs?session=' + encodeURIComponent(id) + '&tail=60')
     state.logs.set(id, data.lines || [])
-  } catch {
-    // keep the previous output
+    state.logErrors.delete(id)
+  } catch (err) {
+    state.logErrors.set(id, (err && err.message) || 'request failed')
   }
 }
 
@@ -1310,11 +1363,6 @@ function approvalForSelection() {
     const apr = approvalFor(s)
     if (apr) return { session: s, approval: apr }
   }
-  const pending = state.approvals.find(a => a.status === 'pending')
-  if (pending) {
-    const session = state.sessions.find(s => s.id === pending.sessionId) || { id: pending.sessionId, provider: pending.provider }
-    return { session, approval: pending }
-  }
   return null
 }
 
@@ -1336,7 +1384,7 @@ $('#search-clear').onclick = () => {
   $('#search').focus()
 }
 $('#btn-review-approvals').onclick = () => { state.tab = 'approvals'; render() }
-$('#error-close').onclick = () => { state.error = null; render() }
+$('#error-close').onclick = () => { state.error = null; state.actionError = null; render() }
 $('#btn-stop-all').onclick = stopAllSessions
 $('#btn-refresh').title = 'Refresh now (Shift+click to reload panel)'
 $('#btn-refresh').onclick = async ev => {
@@ -1373,6 +1421,20 @@ window.addEventListener('keydown', ev => {
   else if (ev.key === '1') { state.tab = 'active'; render() }
   else if (ev.key === '2') { state.tab = 'approvals'; render() }
   else if (ev.key === '3') { state.tab = 'recent'; render() }
+  else if (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight' || ev.key === 'Home' || ev.key === 'End') {
+    const tabs = ['active', 'approvals', 'recent']
+    const idx = tabs.indexOf(state.tab)
+    let next = idx
+    if (ev.key === 'Home') next = 0
+    else if (ev.key === 'End') next = tabs.length - 1
+    else if (ev.key === 'ArrowRight') next = (idx + 1) % tabs.length
+    else next = (idx - 1 + tabs.length) % tabs.length
+    ev.preventDefault()
+    state.tab = tabs[next]
+    render()
+    const tabNode = document.querySelector('.tab[data-tab="' + state.tab + '"]')
+    if (tabNode && tabNode.focus) tabNode.focus()
+  }
   else if (ev.key === 'j' || ev.key === 'ArrowDown') { ev.preventDefault(); moveSelection(1) }
   else if (ev.key === 'k' || ev.key === 'ArrowUp') { ev.preventDefault(); moveSelection(-1) }
   else if (ev.key === 'r') { ev.preventDefault(); refreshNow() }

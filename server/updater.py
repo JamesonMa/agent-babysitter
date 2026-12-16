@@ -35,9 +35,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+import paths
+
 DEFAULT_REPO = "JamesonMa/agent-babysitter"
 DEFAULT_CHANNEL = "stable"
-PRESERVED_NAMES = ("state", ".git", "node_modules")
+PRESERVED_NAMES = ("state", ".git", "node_modules", ".claude", ".env", ".env.local", ".pytest_cache")
 
 FetchJson = Callable[[str], Any]
 FetchBytes = Callable[[str], bytes]
@@ -45,6 +47,20 @@ FetchBytes = Callable[[str], bytes]
 
 def repo_root() -> Path:
     return Path(__file__).resolve().parent.parent
+
+
+def _state_dir_for(root: Path, state_dir: Path | str | None) -> Path:
+    if state_dir:
+        return Path(state_dir)
+    env = os.environ.get("BABYSITTER_STATE_DIR")
+    if env:
+        return Path(env)
+    try:
+        if root.resolve() == repo_root().resolve():
+            return paths.default_state_dir()
+    except OSError:
+        pass
+    return Path(root) / "state"
 
 
 def _utc_now() -> str:
@@ -192,8 +208,8 @@ def check_for_update(
         error = str(exc)
 
     release = select_release(releases, channel=channel)
-    if release is None and error:
-        # Fallback for git checkouts when the API is unreachable.
+    if release is None:
+        # Fallback for git checkouts when the API is unreachable or has no releases.
         tags = _git_fallback_tags(base)
         eligible = [t for t in tags if channel == "beta" or not is_prerelease(t)]
         if eligible:
@@ -214,28 +230,7 @@ def check_for_update(
     available = bool(release and is_newer(latest, current))
     release_info: dict[str, Any] | None = None
     if release:
-        assets = release.get("assets") if isinstance(release.get("assets"), list) else []
-        release_info = {
-            "tag": release.get("tag_name"),
-            "version": latest,
-            "name": release.get("name") or release.get("tag_name"),
-            "html_url": release.get("html_url"),
-            "notes": str(release.get("body") or "")[:4000],
-            "published_at": release.get("published_at"),
-            "prerelease": bool(release.get("prerelease")),
-            "zipball_url": release.get("zipball_url"),
-            "tarball_url": release.get("tarball_url"),
-            "assets": [
-                {
-                    "name": a.get("name"),
-                    "url": a.get("browser_download_url"),
-                    "size": a.get("size"),
-                    "digest": a.get("digest"),
-                }
-                for a in assets
-                if isinstance(a, dict)
-            ],
-        }
+        release_info = _release_info(release)
     return {
         "current_version": current,
         "latest_version": latest,
@@ -248,21 +243,52 @@ def check_for_update(
     }
 
 
+def _release_info(release: dict[str, Any]) -> dict[str, Any]:
+    assets = release.get("assets") if isinstance(release.get("assets"), list) else []
+    return {
+        "tag": release.get("tag_name"),
+        "version": _release_version(release),
+        "name": release.get("name") or release.get("tag_name"),
+        "html_url": release.get("html_url"),
+        "notes": str(release.get("body") or "")[:4000],
+        "published_at": release.get("published_at"),
+        "prerelease": bool(release.get("prerelease")),
+        "zipball_url": release.get("zipball_url"),
+        "tarball_url": release.get("tarball_url"),
+        "assets": [
+            {
+                "name": a.get("name"),
+                "url": a.get("browser_download_url"),
+                "size": a.get("size"),
+                "digest": a.get("digest"),
+            }
+            for a in assets
+            if isinstance(a, dict)
+        ],
+    }
+
+
 def _choose_asset(release: dict[str, Any]) -> dict[str, Any]:
-    """Pick the best downloadable archive (prefer a zip asset with a digest)."""
+    """Pick the best downloadable archive (prefer an asset with a sha256 digest)."""
     assets = release.get("assets") or []
-    zip_assets = [
+    archive_assets = [
         a
         for a in assets
         if isinstance(a, dict)
         and a.get("url")
-        and str(a.get("name") or "").lower().endswith(".zip")
+        and str(a.get("name") or "").lower().endswith((".zip", ".tar.gz", ".tgz"))
     ]
-    with_digest = [a for a in zip_assets if a.get("digest")]
+    with_digest = [
+        a for a in archive_assets
+        if str(a.get("digest") or "").strip().lower().startswith("sha256:")
+    ]
+    zip_with = [a for a in with_digest if str(a.get("name") or "").lower().endswith(".zip")]
+    if zip_with:
+        return zip_with[0]
     if with_digest:
         return with_digest[0]
-    if zip_assets:
-        return zip_assets[0]
+    if archive_assets:
+        return archive_assets[0]
     if release.get("zipball_url"):
         return {"name": "source.zip", "url": release["zipball_url"], "digest": None}
     if release.get("tarball_url"):
@@ -271,13 +297,20 @@ def _choose_asset(release: dict[str, Any]) -> dict[str, Any]:
 
 
 def _verify_digest(data: bytes, digest: str | None) -> None:
-    if not digest:
-        return
+    if not digest or not str(digest).strip():
+        raise ValueError(
+            "Update asset has no published SHA-256 digest; refusing to install an unverified update."
+        )
     expected = str(digest).strip()
     if ":" in expected:
         algo, expected = expected.split(":", 1)
         if algo.lower() != "sha256":
-            return
+            raise ValueError(
+                f"Unsupported update digest algorithm '{algo}'; only sha256 is accepted."
+            )
+    expected = expected.strip()
+    if len(expected) != 64:
+        raise ValueError(f"Invalid sha256 digest in release metadata: {expected!r}")
     actual = hashlib.sha256(data).hexdigest()
     if actual.lower() != expected.lower():
         raise ValueError(
@@ -285,18 +318,36 @@ def _verify_digest(data: bytes, digest: str | None) -> None:
         )
 
 
+_MAX_EXTRACT_FILES = 5000
+_MAX_EXTRACT_BYTES = 200 * 1024 * 1024
+
+
 def _safe_extract(data: bytes, name: str, dest: Path) -> Path:
-    """Extract an archive into `dest`, rejecting path traversal, return payload root."""
+    """Extract an archive into `dest`, rejecting traversal/links, return payload root."""
     dest.mkdir(parents=True, exist_ok=True)
     lower = name.lower()
     if lower.endswith((".tar.gz", ".tgz")):
         with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
             base = dest.resolve()
-            for member in tar.getmembers():
+            members = tar.getmembers()
+            if len(members) > _MAX_EXTRACT_FILES:
+                raise ValueError("Update archive has too many files; refusing to install.")
+            total = 0
+            for member in members:
+                if member.issym() or member.islnk() or member.isdev() or member.isfifo():
+                    raise ValueError(
+                        f"Links or special files are not allowed in update archives: {member.name}"
+                    )
                 target = (dest / member.name).resolve()
                 if not target.is_relative_to(base):
                     raise ValueError(f"Unsafe path in archive: {member.name}")
-            tar.extractall(dest)
+                total += max(0, int(member.size or 0))
+                if total > _MAX_EXTRACT_BYTES:
+                    raise ValueError("Update archive is too large when extracted; refusing to install.")
+            try:
+                tar.extractall(dest, filter="data")
+            except TypeError:
+                tar.extractall(dest)
     else:
         try:
             zf = zipfile.ZipFile(io.BytesIO(data))
@@ -304,10 +355,22 @@ def _safe_extract(data: bytes, name: str, dest: Path) -> Path:
             raise ValueError(f"Update archive is not a valid zip: {exc}") from exc
         with zf:
             base = dest.resolve()
-            for member in zf.namelist():
-                target = (dest / member).resolve()
+            infos = zf.infolist()
+            if len(infos) > _MAX_EXTRACT_FILES:
+                raise ValueError("Update archive has too many files; refusing to install.")
+            total = 0
+            for info in infos:
+                target = (dest / info.filename).resolve()
                 if not target.is_relative_to(base):
-                    raise ValueError(f"Unsafe path in archive: {member}")
+                    raise ValueError(f"Unsafe path in archive: {info.filename}")
+                mode = (info.external_attr >> 16) & 0o170000
+                if mode == 0o120000:
+                    raise ValueError(
+                        f"Symlink entries are not allowed in update archives: {info.filename}"
+                    )
+                total += max(0, int(info.file_size or 0))
+                if total > _MAX_EXTRACT_BYTES:
+                    raise ValueError("Update archive is too large when extracted; refusing to install.")
             zf.extractall(dest)
 
     # GitHub archives wrap files in one top-level directory.
@@ -547,6 +610,45 @@ def apply_update(
         }
 
     release = check.get("release")
+    if target_version:
+        want = str(target_version).strip().lstrip("vV")
+        current_release_ver = str((release or {}).get("version") or "").strip().lstrip("vV")
+        if not release or parse_version(current_release_ver) != parse_version(want):
+            fetcher_json = fetch_json or default_fetch_json
+            try:
+                fetched = fetcher_json(
+                    f"{api_base.rstrip('/')}/repos/{repo}/releases?per_page=30"
+                )
+            except Exception as exc:
+                return {
+                    "updated": False,
+                    "error": str(exc),
+                    "current_version": current,
+                    "summary": f"Could not look up requested version {target_version}: {exc}",
+                }
+            raw_list = (
+                fetched
+                if isinstance(fetched, list)
+                else ([fetched] if isinstance(fetched, dict) else [])
+            )
+            match = next(
+                (
+                    r
+                    for r in raw_list
+                    if isinstance(r, dict)
+                    and not r.get("draft")
+                    and parse_version(_release_version(r)) == parse_version(want)
+                ),
+                None,
+            )
+            if match is None:
+                return {
+                    "updated": False,
+                    "error": f"Requested version {target_version} not found in releases.",
+                    "current_version": current,
+                    "summary": f"Requested version {target_version} was not found in releases.",
+                }
+            release = _release_info(match)
     if not release:
         return {
             "updated": False,
@@ -563,6 +665,12 @@ def apply_update(
         _verify_digest(data, asset.get("digest"))
         payload = _safe_extract(data, str(asset.get("name") or "source.zip"), staging_root)
         new_version = current_version(payload)
+        expected_raw = target_version if target_version else (release.get("version") or check.get("latest_version"))
+        expected_norm = str(expected_raw or "").strip().lstrip("vV")
+        if expected_norm and parse_version(new_version) != parse_version(expected_norm):
+            raise ValueError(
+                f"Update archive VERSION mismatch: expected {expected_norm}, got {new_version}."
+            )
         backup = _swap_tree(payload, base)
         try:
             shutil.rmtree(backup, ignore_errors=True)
@@ -570,7 +678,7 @@ def apply_update(
             pass
         restarted = False
         if restart_daemon:
-            target_state = Path(state_dir) if state_dir else base / "state"
+            target_state = _state_dir_for(base, state_dir)
             restarted = stop_daemon(target_state)
         return {
             "updated": True,
@@ -625,7 +733,7 @@ def status(
     """Local status: current version plus last cached check result, if any."""
     base = Path(root) if root else repo_root()
     current = current_version(base)
-    target_state = Path(state_dir) if state_dir else base / "state"
+    target_state = _state_dir_for(base, state_dir)
     cached: dict[str, Any] | None = None
     try:
         cached = json.loads((target_state / "update_status.json").read_text(encoding="utf-8"))

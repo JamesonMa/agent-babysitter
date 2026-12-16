@@ -1,12 +1,23 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, writeFileSync, mkdirSync } from 'node:fs'
+import { mkdtempSync, writeFileSync, mkdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { readState } from './state.mjs'
+import { readState, readLogLines } from './state.mjs'
+const _tmpDirs = []
+function mkTmp(prefix) {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  _tmpDirs.push(dir)
+  return dir
+}
+process.on('exit', () => {
+  for (const dir of _tmpDirs) {
+    try { rmSync(dir, { recursive: true, force: true }) } catch {}
+  }
+})
 
 test('exposes provider catalog, update status, and version', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'baby-v2-'))
+  const root = mkTmp('baby-v2-')
   const stateDir = join(root, 'state')
   mkdirSync(stateDir, { recursive: true })
   writeFileSync(join(root, 'VERSION'), '2.0.0\n')
@@ -27,7 +38,7 @@ test('exposes provider catalog, update status, and version', async () => {
 })
 
 test('session rows expose director', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'baby-v2-'))
+  const dir = mkTmp('baby-v2-')
   writeFileSync(join(dir, 'sessions.json'), JSON.stringify({
     ses_d: { id: 'ses_d', provider: 'mock', status: 'running', director: 'claude' },
   }))
@@ -36,7 +47,7 @@ test('session rows expose director', async () => {
 })
 
 test('session rows expose tier, backend, finishedAt', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'baby-v2-'))
+  const dir = mkTmp('baby-v2-')
   writeFileSync(join(dir, 'sessions.json'), JSON.stringify({
     ses_1: {
       id: 'ses_1', name: 'worker', provider: 'claude', status: 'completed', model: 'deepseek-flash',
@@ -50,9 +61,25 @@ test('session rows expose tier, backend, finishedAt', async () => {
 })
 
 test('missing providers/update files degrade gracefully', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'baby-v2-'))
+  const dir = mkTmp('baby-v2-')
   const s = await readState(dir)
   assert.deepEqual(s.providers, [])
   assert.equal(s.update, null)
   assert.equal(s.version, '')
+})
+test('textless audit events are synthesized in drawer logs', async () => {
+  const dir = mkTmp('baby-v2-')
+  mkdirSync(join(dir, 'logs'), { recursive: true })
+  const events = [
+    { ts: '2026-12-16T00:00:00Z', kind: 'prompt', text: 'run rm -rf build' },
+    { ts: '2026-12-16T00:00:01Z', kind: 'approval_paused', approval_id: 'apr_1', reason: 'recursive delete' },
+    { ts: '2026-12-16T00:00:02Z', kind: 'approval_granted', approval_id: 'apr_1', note: 'ok' },
+    { ts: '2026-12-16T00:00:03Z', kind: 'mode_changed', from: 'plan', to: 'auto' },
+  ]
+  writeFileSync(join(dir, 'logs', 'ses_a.jsonl'), events.map(e => JSON.stringify(e)).join('\n') + '\n')
+  const lines = readLogLines(dir, 'ses_a', 20)
+  assert.equal(lines.length, 4)
+  assert.match(lines[1].text, /approval apr_1 paused: recursive delete/)
+  assert.match(lines[2].text, /approval apr_1 granted: ok/)
+  assert.equal(lines[3].text, 'mode plan -> auto')
 })

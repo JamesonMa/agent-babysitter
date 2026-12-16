@@ -4,7 +4,7 @@
   "version": "2.0.0",
   "description": "Fire-and-forget multi-agent orchestrator across Claude Code, Codex, OpenCode, Kimi Code, ChatGPT, MiniMax Code, Pi, Hermes, OpenClaw, Copilot CLI, Cursor CLI, Antigravity and more, with cheap-model routing, non-blocking inbox, GitHub auto-updater, and a live control board.",
   "skills": [
-    "./"
+    "./skills/"
   ],
   "types": "./types/index.d.ts"
 }

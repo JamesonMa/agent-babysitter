@@ -22,6 +22,7 @@ if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
 import models  # noqa: E402
+import paths  # noqa: E402
 import providers  # noqa: E402
 
 PROTOCOL_VERSION = "2024-11-05"
@@ -40,7 +41,11 @@ def _read_version() -> str:
 SERVER_VERSION = _read_version()
 MODE_ENUM = ["default", "plan", "manual", "edits", "auto"]
 TIER_ENUM = list(models.TIERS)
-PROVIDER_ENUM = list(providers.SUPPORTED_PROVIDERS)
+PROVIDER_ENUM = list(providers.SUPPORTED_PROVIDERS) + sorted(providers._ALIASES.keys())
+PROVIDER_DESC = (
+    "Provider name or alias (one of: " + ", ".join(dict.fromkeys(PROVIDER_ENUM)) + "; "
+    "custom provider names configured via custom_providers are also accepted)."
+)
 
 TOOLS: list[dict[str, Any]] = [
     {
@@ -64,7 +69,7 @@ TOOLS: list[dict[str, Any]] = [
                     "items": {
                         "type": "object",
                         "properties": {
-                            "provider": {"type": "string", "enum": PROVIDER_ENUM},
+                            "provider": {"type": "string", "description": PROVIDER_DESC},
                             "prompt": {"type": "string"},
                             "cwd": {"type": "string"},
                             "model": {"type": "string", "description": "Explicit model override; bypasses routing rules."},
@@ -80,7 +85,7 @@ TOOLS: list[dict[str, Any]] = [
                         "required": ["provider", "prompt"],
                     },
                 },
-                "provider": {"type": "string", "enum": PROVIDER_ENUM},
+                "provider": {"type": "string", "description": PROVIDER_DESC},
                 "prompt": {"type": "string"},
                 "cwd": {"type": "string"},
                 "model": {"type": "string", "description": "Explicit model override; bypasses routing rules."},
@@ -104,9 +109,9 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "scope": {"type": "string", "enum": ["mine", "all"], "description": "Director scope: 'mine' (default) only sessions owned by this director (BABYSITTER_DIRECTOR); 'all' shows every director's sessions."},
+
                 "session_id": {"type": "string"},
-                "provider": {"type": "string", "enum": PROVIDER_ENUM},
+                "provider": {"type": "string", "description": PROVIDER_DESC},
                 "external_session_id": {"type": "string"},
                 "cwd": {"type": "string"},
                 "prompt": {"type": "string"},
@@ -170,7 +175,7 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "scope": {"type": "string", "enum": ["mine", "all"], "description": "Director scope: 'mine' (default) only sessions owned by this director (BABYSITTER_DIRECTOR); 'all' shows every director's sessions."},
                 "session_id": {"type": "string"},
-                "provider": {"type": "string", "enum": PROVIDER_ENUM},
+                "provider": {"type": "string", "description": PROVIDER_DESC},
                 "status": {
                     "type": "string",
                     "enum": ["queued", "running", "waiting_approval", "completed", "failed", "stopped"],
@@ -376,7 +381,7 @@ TOOLS: list[dict[str, Any]] = [
                 "channel": {"type": "string", "enum": ["stable", "beta"]},
                 "force": {"type": "boolean", "default": False},
                 "version": {"type": "string"},
-                "repo": {"type": "string"},
+
             },
         },
     },
@@ -389,10 +394,7 @@ def _write_message(payload: dict[str, Any]) -> None:
 
 
 def _state_dir() -> Path:
-    override = os.environ.get("BABYSITTER_STATE_DIR")
-    if override:
-        return Path(override)
-    return SERVER_DIR.parent / "state"
+    return paths.default_state_dir()
 
 
 class DaemonClient:
@@ -401,6 +403,7 @@ class DaemonClient:
     def __init__(self) -> None:
         self.info_path = _state_dir() / "daemon.json"
         self.opened = False
+        self._opened_key: tuple[int, str, int] | None = None
         self.director = (os.environ.get("BABYSITTER_DIRECTOR") or "").strip().lower() or None
 
     def _info(self) -> dict[str, Any] | None:
@@ -432,12 +435,15 @@ class DaemonClient:
             info = self._info()
             if info:
                 try:
-                    if not self.opened:
+                    key = (int(info.get("port", 0)), str(info.get("token", "")), int(info.get("pid", 0)))
+                    if not self.opened or self._opened_key != key:
                         self._post("/client/open", {})
                         self.opened = True
+                        self._opened_key = key
                     return
                 except (urllib.error.URLError, OSError, KeyError, ValueError):
                     self.opened = False
+                    self._opened_key = None
             # Start at most one daemon per ensure() call: a second process may
             # be booting, and spawning on every retry used to leave a swarm of
             # daemons racing over daemon.json.
@@ -455,6 +461,8 @@ class DaemonClient:
             kwargs["creationflags"] = (
                 getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
             )
+        else:
+            kwargs["start_new_session"] = True
         subprocess.Popen(
             [sys.executable, str(SERVER_DIR / "daemon.py"), "--state-dir", str(state)],
             stdin=subprocess.DEVNULL,
@@ -465,7 +473,21 @@ class DaemonClient:
 
     def call_tool(self, tool: str, args: dict[str, Any]) -> dict[str, Any]:
         self.ensure()
-        result = self._post("/rpc", {"tool": tool, "args": args, "director": self.director})
+        timeout = 300.0
+        if tool == "babysitter_wait":
+            try:
+                timeout = max(300.0, float(args.get("timeout_seconds", 300)) + 30.0)
+            except (TypeError, ValueError):
+                timeout = 330.0
+        elif tool == "babysitter_update" and str(args.get("action") or "") == "apply":
+            timeout = 330.0
+        elif tool == "babysitter_providers" and bool(args.get("probe", False)):
+            timeout = 150.0
+        result = self._post(
+            "/rpc",
+            {"tool": tool, "args": args, "director": self.director},
+            timeout=timeout,
+        )
         if not result.get("ok"):
             raise RuntimeError(str(result.get("error") or "the daemon call failed"))
         return result.get("data") or {}
@@ -492,7 +514,8 @@ def _render(data: Any) -> str:
 def _error_text(exc: Exception) -> str:
     if isinstance(exc, KeyError) and exc.args:
         return str(exc.args[0])
-    return str(exc)
+    text = str(exc)
+    return text if text.strip() else type(exc).__name__
 
 
 def main() -> None:

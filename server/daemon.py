@@ -30,6 +30,7 @@ SERVER_DIR = Path(__file__).resolve().parent
 if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
+import paths  # noqa: E402
 from manager import SessionManager  # noqa: E402
 
 IDLE_EXIT_SECONDS = 300
@@ -40,7 +41,8 @@ def _error_text(exc: Exception) -> str:
     """KeyError's str() adds quotes; surface the message itself instead."""
     if isinstance(exc, KeyError) and exc.args:
         return str(exc.args[0])
-    return str(exc)
+    text = str(exc)
+    return text if text.strip() else type(exc).__name__
 
 
 def _pid_alive(pid: int) -> bool:
@@ -73,16 +75,36 @@ def _pid_alive(pid: int) -> bool:
 
 def _acquire_daemon_lock(lock_path: Path) -> bool:
     """Exactly one daemon per state dir; a lock left by a dead pid is reclaimed."""
-    for _ in range(2):
+    for _ in range(3):
         try:
             fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         except FileExistsError:
-            try:
-                other = int(lock_path.read_text(encoding="utf-8").strip() or 0)
-            except (OSError, ValueError):
-                other = 0
+            other = 0
+            # Another process may have just created the file but not written its pid yet.
+            for attempt in range(4):
+                try:
+                    text = lock_path.read_text(encoding="utf-8").strip()
+                    other = int(text) if text else 0
+                except (OSError, ValueError):
+                    other = 0
+                if other:
+                    break
+                time.sleep(0.05)
             if other and _pid_alive(other):
                 return False
+            if not other:
+                # Still being written by a live starter; only reclaim an old empty lock.
+                try:
+                    age = time.time() - lock_path.stat().st_mtime
+                except OSError:
+                    age = 0.0
+                if age < 2.0:
+                    return False
+                try:
+                    lock_path.unlink()
+                except OSError:
+                    return False
+                continue
             try:
                 lock_path.unlink()
             except OSError:
@@ -96,11 +118,17 @@ def _acquire_daemon_lock(lock_path: Path) -> bool:
     return False
 
 
+def _safe_chmod(path: Path, mode: int) -> None:
+    if os.name == "nt":
+        return
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
 def state_dir() -> Path:
-    override = os.environ.get("BABYSITTER_STATE_DIR")
-    if override:
-        return Path(override)
-    return SERVER_DIR.parent / "state"
+    return paths.default_state_dir()
 
 
 class Daemon:
@@ -148,7 +176,9 @@ class Daemon:
         info = {"port": self.port, "token": self.token, "pid": os.getpid()}
         tmp = self.info_path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(info), encoding="utf-8")
+        _safe_chmod(tmp, 0o600)
         os.replace(tmp, self.info_path)
+        _safe_chmod(self.info_path, 0o600)
 
     def _cleanup(self) -> None:
         if self._cleaned:
@@ -157,7 +187,7 @@ class Daemon:
         # Shut the manager down first: it may still write logs/session state.
         try:
             if self.loop and not self.loop.is_closed():
-                asyncio.run_coroutine_threadsafe(self.manager.shutdown(), self.loop).result(5)
+                asyncio.run_coroutine_threadsafe(self.manager.shutdown(), self.loop).result(15)
                 self.loop.call_soon_threadsafe(self.loop.stop)
         except Exception:
             pass
@@ -168,9 +198,12 @@ class Daemon:
         except OSError:
             pass
         # daemon.json goes last: clients use its disappearance as "daemon is down".
+        # Only remove it if it still belongs to this process.
         try:
-            self.info_path.unlink()
-        except OSError:
+            current = json.loads(self.info_path.read_text(encoding="utf-8"))
+            if current.get("pid") == os.getpid():
+                self.info_path.unlink()
+        except (OSError, json.JSONDecodeError, AttributeError):
             pass
 
     def _should_auto_check(self) -> bool:
@@ -179,7 +212,10 @@ class Daemon:
             return False
         if not self.manager.config.get("update_auto_check", True):
             return False
-        interval = int(self.manager.config.get("update_check_interval", 86400) or 86400)
+        raw_interval = self.manager.config.get("update_check_interval", 86400)
+        interval = 86400 if raw_interval is None else int(raw_interval)
+        if interval <= 0:
+            return False
         try:
             cached = json.loads((self.state_dir / "update_status.json").read_text(encoding="utf-8"))
             checked = str(cached.get("checked_at") or "")
@@ -200,13 +236,23 @@ class Daemon:
         except Exception:
             pass
 
+    def _has_active_sessions(self) -> bool:
+        return any(
+            str(s.get("status")) in ("queued", "running", "waiting_approval")
+            for s in self.manager.sessions.values()
+        )
+
+    def _should_exit_idle(self, now: float | None = None) -> bool:
+        """Exit only when nobody is attached and no work is queued/running/waiting."""
+        if self.clients > 0 or self._has_active_sessions():
+            return False
+        idle = (time.time() if now is None else now) - self.last_activity
+        return idle > IDLE_EXIT_SECONDS
+
     def _watch_idle(self) -> None:
         while True:
             time.sleep(5)
-            idle = time.time() - self.last_activity
-            if self.clients == 0 and not self.manager.sessions and idle > IDLE_EXIT_SECONDS:
-                break
-            if idle > HARD_EXIT_SECONDS:
+            if self._should_exit_idle():
                 break
         self._cleanup()
         os._exit(0)
@@ -236,15 +282,21 @@ class Daemon:
 
             def _body(self) -> dict[str, Any]:
                 length = int(self.headers.get("Content-Length") or 0)
+                if length < 0 or length > 20 * 1024 * 1024:
+                    raise ValueError("request body too large")
                 if not length:
                     return {}
-                return json.loads(self.rfile.read(length).decode("utf-8"))
+                parsed = json.loads(self.rfile.read(length).decode("utf-8"))
+                if not isinstance(parsed, dict):
+                    raise ValueError("body must be a JSON object")
+                return parsed
 
             def do_GET(self) -> None:  # noqa: N802
                 if not self._authorized():
                     self._send(401, {"error": "unauthorized"})
                     return
                 if self.path == "/api/state":
+                    daemon.last_activity = time.time()
                     self._send(200, daemon.snapshot())
                     return
                 self._send(404, {"error": "not found"})
@@ -288,17 +340,30 @@ class Daemon:
         self._cleanup()
         os._exit(0)
 
-    def _call(self, coro) -> Any:
+    def _call(self, coro, timeout: float = 60.0) -> Any:
         assert self.loop is not None
-        return asyncio.run_coroutine_threadsafe(coro, self.loop).result(60)
+        return asyncio.run_coroutine_threadsafe(coro, self.loop).result(timeout)
 
     def rpc(self, body: dict[str, Any]) -> dict[str, Any]:
         """The model's path: gates and director scoping apply."""
         tool = str(body.get("tool") or "")
-        args = body.get("args") or {}
+        args = body.get("args") if isinstance(body.get("args"), dict) else {}
         director = str(body.get("director") or "").strip() or None
+        timeout = 60.0
+        if tool == "babysitter_wait":
+            try:
+                timeout = max(60.0, float(args.get("timeout_seconds", 300)) + 15.0)
+            except (TypeError, ValueError):
+                timeout = 315.0
+        elif tool == "babysitter_update" and str(args.get("action") or "") == "apply":
+            timeout = 300.0
+        elif tool == "babysitter_providers" and bool(args.get("probe", False)):
+            timeout = 120.0
         try:
-            data = self._call(self.manager.call_tool(tool, args, director=director))
+            data = self._call(
+                self.manager.call_tool(tool, args, director=director),
+                timeout=timeout,
+            )
         except Exception as exc:
             return {"ok": False, "error": _error_text(exc)}
         return {"ok": True, "data": data}
@@ -325,6 +390,7 @@ def main() -> None:
 
     dir_path = Path(args.state_dir) if args.state_dir else state_dir()
     dir_path.mkdir(parents=True, exist_ok=True)
+    _safe_chmod(dir_path, 0o700)
     lock_path = dir_path / "daemon.lock"
     if not _acquire_daemon_lock(lock_path):
         print(
