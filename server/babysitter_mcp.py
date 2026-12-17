@@ -54,8 +54,9 @@ TOOLS: list[dict[str, Any]] = [
             "Fire-and-forget: spawn one or a batch of headless coding-agent sessions across any "
             "supported provider (Claude Code, Codex, OpenCode, Kimi Code, ChatGPT, MiniMax Code, "
             "Pi/Oh My Pi, Hermes, OpenClaw, GitHub Copilot CLI, Cursor CLI, Antigravity, Gemini, "
-            "Qwen, Aider, Crush, Goose, Amp, Droid, Cline, Continue, and more). Returns IMMEDIATELY "
-            "with session IDs; never wait for completion — report the IDs and return control. "
+            "Qwen, Aider, Crush, Goose, Amp, Droid, Cline, Continue, and more). The director "
+            "(babysitter) directs the kids (children: the spawned workers). Returns IMMEDIATELY "
+            "with session IDs; NEVER wait for the kids — report the IDs and return control. "
             "Omit `model` to apply the cost-aware model policy (DeepSeek->DeepSeek Flash, "
             "MiniMax->cheapest Flash, cheap default tier). Use `tier` to request cheap/standard/"
             "frontier; frontier work should be done by the director itself."
@@ -190,7 +191,7 @@ TOOLS: list[dict[str, Any]] = [
             "Non-blocking completion inbox: lists sessions that finished, failed, or need an "
             "approval since the last acknowledgement, with a one-line summary each. Scoped to this "
             "director by default (scope='all' for every director). Call with "
-            "ack=true to mark them acknowledged. Never blocks and never waits for running workers."
+            "ack=true to mark them acknowledged. Never blocks and never waits for the kids (workers)."
         ),
         "inputSchema": {
             "type": "object",
@@ -204,9 +205,10 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "babysitter_wait",
         "description": (
-            "OPTIONAL / opt-in only: block until watched sessions finish, need approval, or time "
-            "out. Do NOT call this by default — babysitter is fire-and-forget. Only use when the "
-            "user explicitly asks to wait for specific sessions."
+            "Do NOT call this — NEVER wait for the kids (workers). The director must not block on "
+            "spawned sessions; babysitter is fire-and-forget, so check babysitter_inbox instead. "
+            "Only use this if the user explicitly demands waiting on specific sessions (then it "
+            "blocks until they finish, need approval, or time out)."
         ),
         "inputSchema": {
             "type": "object",

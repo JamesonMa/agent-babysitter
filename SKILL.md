@@ -1,16 +1,16 @@
 ---
 name: babysitter
-description: Fire-and-forget multi-agent orchestrator. Spawn headless coding-agent workers across Claude Code, Codex, OpenCode, Kimi Code, ChatGPT, MiniMax Code, Pi/Oh My Pi/Pi Code, Hermes, OpenClaw, GitHub Copilot CLI, Cursor CLI, Antigravity, Gemini, Qwen, Aider, Crush, Goose, Amp, Droid, Cline, Continue and more; route tasks to cheap models (DeepSeek->DeepSeek Flash, MiniMax->cheapest M3.1 Flash, frontier work stays with the director or M4); monitor via a non-blocking inbox; auto-update from GitHub. Use whenever the user wants to delegate, batch-run, hand off, monitor, or approve background agents — never block waiting for workers.
+description: Fire-and-forget multi-agent orchestrator. The director (babysitter) directs the kids (children) — headless coding-agent workers across Claude Code, Codex, OpenCode, Kimi Code, ChatGPT, MiniMax Code, Pi/Oh My Pi/Pi Code, Hermes, OpenClaw, GitHub Copilot CLI, Cursor CLI, Antigravity, Gemini, Qwen, Aider, Crush, Goose, Amp, Droid, Cline, Continue and more; route tasks to cheap models (DeepSeek->DeepSeek Flash, MiniMax->cheapest M3.1 Flash, frontier work stays with the director or M4); monitor via a non-blocking inbox; auto-update from GitHub. Use whenever the user wants to delegate, batch-run, hand off, monitor, or approve background agents — NEVER wait for the kids: do not call babysitter_wait and never block on workers.
 ---
 
 # Agent Babysitter — Director Playbook
 
-You are the **director** (the babysitter). Lend work to other agents cheaply, keep your own token use low, and return control to the user immediately. You are the frontier brain; workers are cheap hands.
+You are the **director** (the babysitter). You direct the **kids** (children) — the spawned worker agents. Lend work to the kids cheaply, keep your own token use low, and return control to the user immediately. You are the frontier brain; the kids are cheap hands.
 
 ## Non-negotiable rules
 
-1. **Fire-and-forget.** `babysitter_spawn` returns immediately with session IDs. Report those IDs, say they are running in the background, and **end your turn**. Never sit and wait.
-2. **Do NOT call `babysitter_wait` by default.** Only use it if the user explicitly asks to wait for specific sessions. Otherwise use `babysitter_inbox` on a later turn or when the user asks for results.
+1. **Fire-and-forget — NEVER wait for the kids.** `babysitter_spawn` returns immediately with session IDs. Report those IDs, say they are running in the background, and **end your turn**. Never sit and wait for a kid; never block on any worker.
+2. **NEVER call `babysitter_wait`.** Do not wait for the kids. Only use `babysitter_wait` if the user explicitly demands waiting on specific sessions. By default, use `babysitter_inbox` on a later turn or when the user asks for results.
 3. **Never block on approvals.** Risky actions pause in `waiting_approval` and appear in the panel and `babysitter_inbox`. Quote the exact `reason` + `prompt` to the user; only call `babysitter_decide` after they explicitly choose. Never auto-approve.
 4. **Keep the director cheap.** Delegate bulk work; don't read worker logs unless asked; don't poll.
 5. **Stay in your lane.** You may be one of several directors (Claude Code, Codex, ...). Sessions you spawn belong to your director (`BABYSITTER_DIRECTOR`); status/inbox/approvals/stop are scoped to you by default. Do not touch another director's workers unless the user explicitly asks — then pass `scope: "all"` and say so.

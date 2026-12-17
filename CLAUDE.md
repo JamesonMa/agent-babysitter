@@ -6,6 +6,8 @@ Guidance for Claude Code working in this repository.
 
 Agent Babysitter is a fire-and-forget multi-agent orchestrator. A director agent (Claude Code, Codex, Antigravity, ...) calls MCP tools (`babysitter_*`) to spawn headless workers across 27 coding-agent CLIs, route them to cheap models, and monitor them without blocking.
 
+Terminology: the **director** (also called the **babysitter**) is the agent that directs the subagents; the **kid** (or **children**) are the agents being directed (the spawned workers).
+
 Architecture:
 
 - `server/babysitter_mcp.py` — JSON-RPC 2.0 stdio MCP proxy (16 tools). Reads `BABYSITTER_DIRECTOR` from env and forwards every `/rpc` call to the daemon.
@@ -48,7 +50,7 @@ python server/updater.py apply --force
 
 ## Core invariants / gotchas
 
-- **Non-blocking by default**: `babysitter_spawn` returns immediately; never make the director wait on workers. `babysitter_wait` is opt-in only; use `babysitter_inbox` instead. Keep skills/descriptions aligned.
+- **Non-blocking by default — NEVER wait**: `babysitter_spawn` returns immediately; the director (babysitter) never waits for the kids (children/workers). `babysitter_wait` is discouraged and must not be called unless the user explicitly demands it; use `babysitter_inbox` instead. Keep skills/descriptions aligned.
 - **Security boundaries (review-hardened)**: model path `/rpc` cannot mutate `extra_allow/deny_patterns`, `custom_providers`, `update_repo/channel/auto_check`, `notify_webhook_url`, `default_models/modes`, `permission_mode`, or `director_defaults` (`update_config(..., trusted=False)` refuses them); `babysitter_update apply` is user-path only; model-path `babysitter_logs external_log_path` is restricted to known session stores; `scope: "all"` cannot decide another director's approval; clients without `BABYSITTER_DIRECTOR` see only unowned sessions. The approval gate remains a workflow/user gate (model-path `babysitter_decide` is still callable after asking the user) — not a sandbox against a prompt-injected director.
 - **Windows shims**: never launch `.cmd`/`.bat` through `cmd.exe` (injection/spaces); `providers._resolve_batch_shim` resolves npm shims to node+script/exe; child shutdown uses tree-kill (`taskkill /T /F`).
 - **Model rules**: DeepSeek backend → `deepseek-flash`; MiniMax backend → `m3.1-flash` (M3.1 Flash, not F3.1); frontier intelligence → director itself, `m4` only via `frontier_delegate`/explicit `model`. Explicit `model` always wins. Each provider exposes `models: {backend, tiers, known, detected_model, frontier}`.
