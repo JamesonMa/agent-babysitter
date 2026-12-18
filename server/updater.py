@@ -23,6 +23,7 @@ import json
 import os
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import tarfile
@@ -107,6 +108,17 @@ def is_newer(candidate: str, current: str) -> bool:
     return parse_version(candidate) > parse_version(current)
 
 
+def _ssl_context() -> ssl.SSLContext:
+    """CA bundle for HTTPS: certifi when present (Python.org macOS builds ship
+    without a linked CA store), else the platform default."""
+    try:
+        import certifi  # type: ignore
+
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        return ssl.create_default_context()
+
+
 def default_fetch_json(url: str) -> Any:
     headers = {
         "User-Agent": f"agent-babysitter/{current_version()}",
@@ -116,7 +128,7 @@ def default_fetch_json(url: str) -> Any:
     if token:
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=15) as resp:
+    with urllib.request.urlopen(req, timeout=15, context=_ssl_context()) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
@@ -126,7 +138,7 @@ def default_fetch_bytes(url: str) -> bytes:
     if token and "api.github.com" in url:
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=60) as resp:
+    with urllib.request.urlopen(req, timeout=60, context=_ssl_context()) as resp:
         return resp.read()
 
 

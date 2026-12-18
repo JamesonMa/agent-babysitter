@@ -84,3 +84,4 @@ Legend: `[x]` shipped & tested, `[~]` partially shipped, `[ ]` deferred.
 - [x] CC Switch v4 detection: reads `~/.cc-switch/cc-switch.db` (SQLite) + `settings.json` when the legacy `config.json` is absent; strips Claude Code's `[1M]` model suffix.
 - [x] Live config files win over stale CC Switch rows; CC Switch hints fill in when configs are empty or point at its local proxy. Claude alias `model: "sonnet"` resolves through `ANTHROPIC_DEFAULT_SONNET_MODEL`.
 - [x] Docs rewritten for accuracy: README, both SKILL.md copies, plugin descriptions, MCP tool descriptions, CLAUDE.md, board fallback catalog. Tests updated (148 total).
+- [x] Updater HTTPS uses certifi's CA bundle when available (Python.org macOS builds ship without a linked CA store). Claude Code marketplace manifest added (`.claude-plugin/marketplace.json`).
