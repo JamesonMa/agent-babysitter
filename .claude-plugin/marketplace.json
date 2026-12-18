@@ -1,0 +1,17 @@
+{
+  "name": "agent-babysitter",
+  "description": "Agent Babysitter: fire-and-forget multi-agent orchestration for coding-agent CLIs.",
+  "owner": {
+    "name": "JamesonMa",
+    "url": "https://github.com/JamesonMa"
+  },
+  "plugins": [
+    {
+      "name": "agent-babysitter",
+      "source": ".",
+      "description": "Fire-and-forget multi-agent orchestrator: spawn headless workers across 27 coding-agent CLIs, route tasks to cheap model tiers automatically, collect results from a non-blocking inbox, and monitor them on a live Background Agents board.",
+      "category": "orchestration",
+      "tags": ["multi-agent", "orchestrator", "background-agents", "mcp", "subagents"]
+    }
+  ]
+}

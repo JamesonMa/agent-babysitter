@@ -1,8 +1,17 @@
 {
   "$schema": "https://anthropic.com/claude-code/plugin.schema.json",
   "name": "agent-babysitter",
+  "displayName": "Agent Babysitter",
   "version": "2.0.1",
   "description": "Fire-and-forget multi-agent orchestrator for Claude Code: spawn headless workers across 27 coding-agent CLIs, route tasks to cheap model tiers automatically, collect results from a non-blocking inbox, and monitor them on a live Background Agents board.",
+  "author": {
+    "name": "JamesonMa",
+    "url": "https://github.com/JamesonMa"
+  },
+  "homepage": "https://github.com/JamesonMa/agent-babysitter",
+  "repository": "https://github.com/JamesonMa/agent-babysitter",
+  "license": "MIT",
+  "keywords": ["multi-agent", "orchestrator", "background-agents", "mcp", "subagents"],
   "skills": [
     "./skills/"
   ],

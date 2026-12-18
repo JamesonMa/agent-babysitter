@@ -10,6 +10,25 @@ A **director** agent (Claude Code, Codex, Antigravity, …) spawns headless **wo
 
 ## Quick start
 
+### Claude Code — native plugin (recommended)
+
+Inside a Claude Code session, run:
+
+```
+/plugin install agent-babysitter --marketplace JamesonMa/agent-babysitter
+```
+
+Or from your shell:
+
+```bash
+claude plugin marketplace add JamesonMa/agent-babysitter
+claude plugin install agent-babysitter@agent-babysitter
+```
+
+Restart the session. This loads the `babysitter` skill, the `agent-babysitter` MCP server (16 tools) and the TUI panel, and Claude Code keeps it updated from the marketplace.
+
+### Any agent — cross-agent installer
+
 1. **Install the director into your agents** (writes config/skill files only — never installs CLI packages):
    ```bash
    python scripts/install_agents.py --agent claude --agent codex
@@ -328,7 +347,7 @@ Custom provider names/aliases cannot collide with built-in providers. Per-provid
 
 ```text
 VERSION                         single version source (2.0.1)
-plugin.json / .claude-plugin/   agent manifests
+plugin.json / .claude-plugin/   agent manifests (Antigravity plugin.json; Claude Code plugin.json + marketplace.json)
 SKILL.md / skills/babysitter/   director playbooks (non-blocking, routing, model rules)
 CLAUDE.md                       contributor/agent engineering guide
 server/
