@@ -350,6 +350,7 @@ VERSION                         single version source (2.0.1)
 plugin.json / .claude-plugin/   agent manifests (Antigravity plugin.json; Claude Code plugin.json + marketplace.json)
 SKILL.md / skills/babysitter/   director playbooks (non-blocking, routing, model rules)
 CLAUDE.md                       contributor/agent engineering guide
+TODO.md                         status / roadmap checklist
 server/
   babysitter_mcp.py             16-tool MCP stdio proxy
   daemon.py                     loopback daemon + /user/* actions

@@ -11,7 +11,7 @@ Legend: `[x]` shipped & tested, `[~]` partially shipped, `[ ]` deferred.
 - [~] Guardrails: `max_turns` per-session cap shipped; token/cost accounting deferred (CLI streams don't expose reliable usage across all 27 providers).
 
 ## 1. Auto-updater — DONE
-- [x] Single `VERSION` source (2.0.0) + manifests in sync; version in `/health`/state.
+- [x] Single `VERSION` source + manifests in sync; version in `/health`/state.
 - [x] GitHub Releases check with semver, `stable`/`beta` channels, auth token, caching, git-tag fallback, offline degradation.
 - [x] Safe apply: archive download, SHA-256 digest verify when published, zip/tar extraction with traversal guard, staging validation, atomic swap preserving `state/`, `.git/`, `node_modules/`, rollback on failure.
 - [x] Daemon restart after swap (delayed stop; next tool call starts updated code).
@@ -30,8 +30,8 @@ Legend: `[x]` shipped & tested, `[~]` partially shipped, `[ ]` deferred.
 - [ ] Deferred: niche GUI-only agents without a real headless/IPC interface (Roo, Cody, Trae, Kiro, Jules).
 
 ## 3. Model detection & model-picking rules — DONE
-- [x] Effective-config resolver: env vars, `~/.claude/settings.json`, `~/.codex/config.toml`, `~/.cc-switch/config.json`, `~/.<provider>/config.*`.
-- [x] Backend fingerprinting (deepseek/minimax/moonshot/zhipu/qwen/google/openrouter/anthropic/openai/local).
+- [x] Effective-config resolver: env vars, `~/.claude/settings.json`, `~/.codex/config.toml`, CC Switch (legacy `~/.cc-switch/config.json` + v4 `~/.cc-switch/cc-switch.db` + `settings.json`), `~/.<provider>/config.*`; live config files win over stale CC Switch rows.
+- [x] Backend fingerprinting (deepseek/minimax/moonshot/zhipu/qwen/google/mimo/xai/openrouter/anthropic/openai/local).
 - [x] Rule 1: DeepSeek → `deepseek-flash`. Rule 2: MiniMax → `MiniMax-M3.1-Flash`. Rule 3: frontier → director itself; with `frontier_delegate`, workers use their own backend's frontier model (MiniMax → `MiniMax-M4`, Anthropic → `claude-fable-5-2`, OpenAI → `gpt-6.3-astra`, DeepSeek → `deepseek-v4-pro`, …). Rule 4: cheap default workers.
 - [x] Configurable `model_policy` (auto_route, default_tier, frontier_delegate, frontier_model, deepseek_model, minimax_model, catalog) + routing decision logged per session.
 - [x] `babysitter_model` (`detect` / `resolve` / `policy`) + tests including CC Switch redirects.
@@ -54,12 +54,12 @@ Legend: `[x]` shipped & tested, `[~]` partially shipped, `[ ]` deferred.
 - [x] `scripts/install_agents.py` cross-agent installer: auto-detect, per-agent MCP config formats (JSON `mcpServers`, OpenCode, Codex TOML blocks, Zed context_servers, Claude plugin), skill copies, idempotent merges, `--list`, `--dry-run`, `--doctor` (MCP handshake verification).
 - [x] Thin `install.ps1` (PowerShell switch mapping incl. legacy `-Claude`) and `install.sh` wrappers.
 - [x] README rewritten with all install targets, model policy, updater, custom providers, board features.
-- [x] Antigravity plugin manifests bumped to 2.0.0.
+- [x] Plugin manifests in sync with `VERSION` (2.0.1) — Antigravity `plugin.json` and Claude Code `.claude-plugin/plugin.json` + `marketplace.json`.
 
 ## 6. Testing — DONE
 - [x] `tests/test_babysitter.py` — 37 tests (policy, modes, daemon, MCP e2e).
-- [x] `tests/test_v2.py` — 90 tests (routing, providers, updater, inbox/webhook, stress 120 tasks, installer all agents/doctor, board assets/contrast).
-- [x] Node tests — 19 tests (`state.test.mjs`, `daemon_api.test.mjs`, `board_v2.test.mjs`).
+- [x] `tests/test_v2.py` — 92 tests (routing, providers, updater, inbox/webhook, stress 120 tasks, installer all agents/doctor, board assets/contrast).
+- [x] Node tests — 19 tests (`state.test.mjs`, `daemon_api.test.mjs`, `board_v2.test.mjs`). Total: 148 tests (37 + 92 + 19).
 - [x] Repeated full runs green; compile/syntax checks green.
 - [x] Real browser verification of the board via headless Chrome (light/dark at-rest computed styles, screenshots, theme persistence, keyboard nav, approve, update install, logs, legend, search).
 
