@@ -59,8 +59,10 @@ class ModelRoutingTests(unittest.TestCase):
         cases = [
             ("https://api.deepseek.com/v1", "deepseek"),
             ("https://api.minimax.chat/v1", "minimax"),
-            ("MiniMax-M2", "minimax"),
-            ("kimi-k2 via moonshot", "moonshot"),
+            ("MiniMax-M4", "minimax"),
+            ("kimi-k3.1-pro via moonshot", "moonshot"),
+            ("mimo-v2.6-flash", "mimo"),
+            ("grok-4.7 via x.ai", "xai"),
             ("https://open.bigmodel.cn/api/paas/v4", "zhipu"),
             ("https://dashscope.aliyuncs.com/compatible-mode", "qwen"),
             ("generativelanguage.googleapis.com", "google"),
@@ -94,7 +96,7 @@ class ModelRoutingTests(unittest.TestCase):
                 "providers": {
                     "anthropic": {"settingsConfig": {"env": {"ANTHROPIC_BASE_URL": "https://api.anthropic.com"}}},
                     "mm": {"settingsConfig": {"env": {"ANTHROPIC_BASE_URL": "https://api.minimax.io/anthropic",
-                                                     "ANTHROPIC_MODEL": "MiniMax-M2"}}},
+                                                     "ANTHROPIC_MODEL": "MiniMax-M3.1-Flash"}}},
                 },
             }
         }
@@ -104,7 +106,7 @@ class ModelRoutingTests(unittest.TestCase):
             self.assertEqual(detected["backend"], "minimax")
             self.assertIn("cc-switch", detected["source"])
             decision = models.resolve_model("claude", tier="cheap", env={}, home=home)
-            self.assertEqual(decision["model"], "m3.1-flash")
+            self.assertEqual(decision["model"], "MiniMax-M3.1-Flash")
             self.assertEqual(decision["rule"], "minimax_cheapest_flash")
         finally:
             _cleanup_home(home)
@@ -124,10 +126,125 @@ class ModelRoutingTests(unittest.TestCase):
         finally:
             _cleanup_home(home)
 
+    def test_cc_switch_v4_sqlite_detection(self) -> None:
+        import sqlite3
+
+        home = _make_home({})
+        cc_dir = home / ".cc-switch"
+        cc_dir.mkdir(parents=True, exist_ok=True)
+        (cc_dir / "settings.json").write_text(json.dumps({
+            "currentProviderClaude": "ds-provider",
+            "currentProviderCodex": "kimi-provider",
+        }), encoding="utf-8")
+        conn = sqlite3.connect(cc_dir / "cc-switch.db")
+        conn.execute(
+            "CREATE TABLE providers (id TEXT, app_type TEXT, name TEXT, "
+            "settings_config TEXT, is_current INTEGER, category TEXT)"
+        )
+        conn.executemany("INSERT INTO providers VALUES (?,?,?,?,?,?)", [
+            ("ds-provider", "claude", "DeepSeek", json.dumps({"env": {
+                "ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic",
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL": "deepseek-flash[1M]",
+                "ANTHROPIC_DEFAULT_OPUS_MODEL": "deepseek-v4-pro[1M]",
+            }}), 1, "cn_official"),
+            ("mm-provider", "claude", "MiniMax", json.dumps({"env": {
+                "ANTHROPIC_BASE_URL": "https://api.minimax.cn/anthropic",
+                "ANTHROPIC_MODEL": "MiniMax-M3.1-Flash[1M]",
+            }}), 0, "cn_official"),
+            ("kimi-provider", "codex", "Kimi", json.dumps({
+                "auth": {"OPENAI_API_KEY": "sk-not-read"},
+                "config": 'model = "kimi-k3.1-pro"\nmodel_provider = "custom"\n\n'
+                          '[model_providers.custom]\nbase_url = "https://api.moonshot.cn/v1"\n',
+            }), 1, "custom"),
+        ])
+        conn.commit()
+        conn.close()
+        try:
+            detected = models.detect_for_provider("claude", env={}, home=home)
+            self.assertEqual(detected["backend"], "deepseek")
+            self.assertIn("cc-switch.db", detected["source"])
+            self.assertEqual(detected["detected_model"], "deepseek-flash")
+            self.assertEqual(
+                models.resolve_model("claude", tier="cheap", env={}, home=home)["model"],
+                "deepseek-flash",
+            )
+            frontier = models.resolve_model(
+                "claude", tier="frontier", env={}, home=home,
+                policy={"frontier_delegate": True},
+            )
+            self.assertEqual(frontier["model"], "deepseek-v4-pro")
+            kimi = models.detect_for_provider("codex", env={}, home=home)
+            self.assertEqual(kimi["backend"], "moonshot")
+            self.assertEqual(kimi["detected_model"], "kimi-k3.1-pro")
+            self.assertEqual(
+                models.resolve_model("codex", tier="cheap", env={}, home=home)["model"],
+                "kimi-k3.1-pro",
+            )
+        finally:
+            _cleanup_home(home)
+
+    def test_live_config_wins_and_claude_alias_resolves(self) -> None:
+        # Claude Code: settings.json says model "sonnet"; the gateway env maps
+        # sonnet -> deepseek-flash[1M]; the real id is deepseek-flash.
+        home = _make_home({
+            ".claude/settings.json": json.dumps({
+                "model": "sonnet",
+                "env": {
+                    "ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic",
+                    "ANTHROPIC_DEFAULT_SONNET_MODEL": "deepseek-flash[1M]",
+                },
+            }),
+        })
+        try:
+            d = models.detect_for_provider("claude", env={}, home=home)
+            self.assertEqual(d["backend"], "deepseek")
+            self.assertEqual(d["detected_model"], "deepseek-flash")
+            self.assertNotIn("cc-switch", d["source"])
+        finally:
+            _cleanup_home(home)
+
+        # Codex: a live ~/.codex/config.toml wins over a stale CC Switch row.
+        import sqlite3
+
+        home = _make_home({})
+        cc_dir = home / ".cc-switch"
+        cc_dir.mkdir(parents=True)
+        conn = sqlite3.connect(cc_dir / "cc-switch.db")
+        conn.execute(
+            "CREATE TABLE providers (id TEXT, app_type TEXT, name TEXT, "
+            "settings_config TEXT, is_current INTEGER, category TEXT)"
+        )
+        conn.execute("INSERT INTO providers VALUES (?,?,?,?,?,?)", (
+            "kimi-provider", "codex", "Kimi",
+            json.dumps({"config": 'model = "kimi-k3.1-pro"\nbase_url = "https://api.moonshot.cn/v1"\n'}),
+            1, "custom",
+        ))
+        conn.commit()
+        conn.close()
+        (cc_dir / "settings.json").write_text(
+            json.dumps({"currentProviderCodex": "kimi-provider"}), encoding="utf-8"
+        )
+        (home / ".codex").mkdir()
+        (home / ".codex" / "config.toml").write_text(
+            'model_provider = "nwafu"\nmodel = "gpt-6-astra"\n\n'
+            '[model_providers.nwafu]\nbase_url = "https://api.nwafu-ai.cn/v1"\n',
+            encoding="utf-8",
+        )
+        try:
+            d = models.detect_for_provider("codex", env={}, home=home)
+            self.assertEqual(d["backend"], "openai")
+            self.assertEqual(d["detected_model"], "gpt-6-astra")
+            self.assertEqual(
+                models.resolve_model("codex", tier="cheap", env={}, home=home)["model"],
+                "gpt-6-luna",
+            )
+        finally:
+            _cleanup_home(home)
+
     def test_codex_toml_detects_deepseek_and_minimax(self) -> None:
         for base_url, expected_backend, expected_model in [
             ("https://api.deepseek.com/v1", "deepseek", "deepseek-flash"),
-            ("https://api.minimax.io/v1", "minimax", "m3.1-flash"),
+            ("https://api.minimax.io/v1", "minimax", "MiniMax-M3.1-Flash"),
         ]:
             home = _make_home({
                 ".codex/config.toml": f'model = "some-model"\nmodel_provider = "custom"\n\n[model_providers.custom]\nbase_url = "{base_url}"\n',
@@ -150,7 +267,7 @@ class ModelRoutingTests(unittest.TestCase):
         finally:
             _cleanup_home(home)
 
-    def test_frontier_goes_to_director_or_m4(self) -> None:
+    def test_frontier_goes_to_director_or_backend_frontier(self) -> None:
         env = {"MINIMAX_BASE_URL": "https://api.minimax.io/v1"}
         home = _make_home({})
         try:
@@ -159,14 +276,44 @@ class ModelRoutingTests(unittest.TestCase):
             self.assertIsNone(decision["model"])
             self.assertEqual(decision["rule"], "frontier_director")
             self.assertEqual(decision["backend"], "minimax")
+            self.assertIn("MiniMax-M4", decision["reason"])
 
             delegated = models.resolve_model(
                 "minimax", tier="frontier", env=env, home=home,
                 policy={"frontier_delegate": True},
             )
             self.assertEqual(delegated["owner"], "worker")
-            self.assertEqual(delegated["model"], "m4")
-            self.assertEqual(delegated["rule"], "frontier_m4_fallback")
+            self.assertEqual(delegated["model"], "MiniMax-M4")
+            self.assertEqual(delegated["rule"], "frontier_delegate")
+
+            # M4 is MiniMax's frontier model; other backends use their own.
+            anth_env = {"ANTHROPIC_BASE_URL": "https://api.anthropic.com"}
+            anth = models.resolve_model(
+                "claude", tier="frontier", env=anth_env, home=home,
+                policy={"frontier_delegate": True},
+            )
+            self.assertEqual(anth["backend"], "anthropic")
+            self.assertEqual(anth["model"], "claude-fable-5-2")
+            self.assertEqual(anth["rule"], "frontier_delegate")
+
+            override = models.resolve_model(
+                "claude", tier="frontier", env=anth_env, home=home,
+                policy={"frontier_delegate": True, "frontier_model": "my-frontier"},
+            )
+            self.assertEqual(override["model"], "my-frontier")
+
+            info = models.models_for_backend("anthropic", policy={"frontier_delegate": True})
+            self.assertEqual(info["frontier"]["delegate_model"], "claude-fable-5-2")
+            self.assertEqual(info["frontier"]["owner"], "worker")
+            self.assertIn("claude-opus-5-5", info["known"])
+            self.assertNotIn("MiniMax-M4", info["known"])
+
+            # Opus 5.5 stays available as a cheaper explicit frontier choice.
+            opus_frontier = models.resolve_model(
+                "claude", tier="frontier", env=anth_env, home=home,
+                policy={"frontier_delegate": True, "catalog": {"anthropic": {"frontier": "claude-opus-5-5"}}},
+            )
+            self.assertEqual(opus_frontier["model"], "claude-opus-5-5")
         finally:
             _cleanup_home(home)
 
@@ -191,8 +338,8 @@ class ModelRoutingTests(unittest.TestCase):
             self.assertEqual(decision["backend"], "anthropic")
             self.assertEqual(decision["model"], "tiny-claude")
             self.assertEqual(decision["rule"], "catalog_anthropic_cheap")
-            self.assertEqual(models.resolve_model("codex", tier="standard", env={}, home=home)["model"], "gpt-5")
-            self.assertEqual(models.resolve_model("gemini", tier="cheap", env={}, home=home)["model"], "gemini-flash")
+            self.assertEqual(models.resolve_model("codex", tier="standard", env={}, home=home)["model"], "gpt-6.2-sol")
+            self.assertEqual(models.resolve_model("gemini", tier="cheap", env={}, home=home)["model"], "gemini-4-hydrogen")
         finally:
             _cleanup_home(home)
 
@@ -426,17 +573,17 @@ class ProviderRegistryTests(unittest.TestCase):
             self.assertIn("cheap", row["models"]["tiers"])
             self.assertIn("standard", row["models"]["tiers"])
             self.assertIn("frontier", row["models"]["tiers"])
-        self.assertEqual(by_name["kimi"]["models"]["tiers"]["cheap"], "kimi-flash")
-        self.assertEqual(by_name["minimax"]["models"]["tiers"]["cheap"], "m3.1-flash")
-        self.assertIn("m3.1-flash", by_name["minimax"]["models"]["known"])
+        self.assertEqual(by_name["kimi"]["models"]["tiers"]["cheap"], "kimi-k3.1-pro")
+        self.assertEqual(by_name["minimax"]["models"]["tiers"]["cheap"], "MiniMax-M3.1-Flash")
+        self.assertIn("MiniMax-M3.1-Flash", by_name["minimax"]["models"]["known"])
         self.assertIn(by_name["claude"]["models"]["backend"], models.BACKENDS)
-        self.assertEqual(models.models_for_backend("anthropic")["tiers"]["cheap"], "haiku")
-        self.assertEqual(models.models_for_backend("openai")["tiers"]["cheap"], "gpt-5-mini")
+        self.assertEqual(models.models_for_backend("anthropic")["tiers"]["cheap"], "claude-haiku-5-5")
+        self.assertEqual(models.models_for_backend("openai")["tiers"]["cheap"], "gpt-6-luna")
         tmp_home = _make_home({})
         try:
             self.assertEqual(
                 models.models_for_provider("claude", env={}, home=tmp_home)["tiers"]["cheap"],
-                "haiku",
+                "claude-haiku-5-5",
             )
         finally:
             _cleanup_home(tmp_home)
@@ -1000,7 +1147,9 @@ class ManagerV2Tests(unittest.TestCase):
 
                 await m.update_config(model_policy={"frontier_delegate": True})
                 decision = m._resolve_model_for("claude", tier="frontier")
-                self.assertEqual(decision["model"], "m4")
+                # Claude is redirected to DeepSeek here, so frontier uses DeepSeek's
+                # frontier model — not MiniMax's m4.
+                self.assertEqual(decision["model"], "deepseek-v4-pro")
                 self.assertEqual(decision["owner"], "worker")
                 await m.shutdown()
             finally:
@@ -1314,8 +1463,8 @@ class McpV2Tests(unittest.TestCase):
         self.assertNotIn("chatgpt", names)
         self.assertIn("supported", res["summary"])
         row = next(p for p in res["providers"] if p["provider"] == "minimax")
-        self.assertEqual(row["models"]["tiers"]["cheap"], "m3.1-flash")
-        self.assertIn("m3.1-flash", row["models"]["known"])
+        self.assertEqual(row["models"]["tiers"]["cheap"], "MiniMax-M3.1-Flash")
+        self.assertIn("MiniMax-M3.1-Flash", row["models"]["known"])
         row = next(p for p in res["providers"] if p["provider"] == "claude")
         self.assertIn("models", row)
         self.assertIn("known", row["models"])
@@ -1328,11 +1477,11 @@ class McpV2Tests(unittest.TestCase):
     def test_model_tool_actions(self) -> None:
         policy = self.client.call_tool("babysitter_model", {"action": "policy"})
         self.assertEqual(policy["policy"]["deepseek_model"], "deepseek-flash")
-        self.assertEqual(policy["policy"]["minimax_model"], "m3.1-flash")
+        self.assertEqual(policy["policy"]["minimax_model"], "MiniMax-M3.1-Flash")
         detected = self.client.call_tool("babysitter_model", {"action": "detect", "provider": "claude"})
         self.assertIn("backend", detected["detected"])
         resolved = self.client.call_tool("babysitter_model", {"action": "resolve", "provider": "minimax", "tier": "cheap"})
-        self.assertEqual(resolved["decision"]["model"], "m3.1-flash")
+        self.assertEqual(resolved["decision"]["model"], "MiniMax-M3.1-Flash")
         frontier = self.client.call_tool("babysitter_model", {"action": "resolve", "provider": "claude", "tier": "frontier"})
         self.assertEqual(frontier["decision"]["owner"], "director")
         explicit = self.client.call_tool("babysitter_model", {"action": "resolve", "provider": "claude", "model": "x-model"})
@@ -1831,7 +1980,10 @@ class InstallerTests(unittest.TestCase):
         (dest / "state/logs/ses_keep.jsonl").write_text('{"kind":"assistant","text":"hi"}\n', encoding="utf-8")
         (dest / "VERSION").write_text("1.0.0\n", encoding="utf-8")
         self.assertEqual(self._run(["--home", str(self.home), "--agent", "antigravity", "--python", self.python]), 0)
-        self.assertEqual(updater.current_version(dest), "2.0.0")
+        self.assertEqual(
+            updater.current_version(dest),
+            (PLUGIN_DIR / "VERSION").read_text(encoding="utf-8").strip(),
+        )
         self.assertIn("ses_keep", (dest / "state/sessions.json").read_text(encoding="utf-8"))
         self.assertIn("hi", (dest / "state/logs/ses_keep.jsonl").read_text(encoding="utf-8"))
         self.assertTrue((dest / "server/models.py").is_file())

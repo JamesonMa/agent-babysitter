@@ -54,12 +54,12 @@ TOOLS: list[dict[str, Any]] = [
             "Fire-and-forget: spawn one or a batch of headless coding-agent sessions across any "
             "supported provider (Claude Code, Codex, OpenCode, Kimi Code, ChatGPT, MiniMax Code, "
             "Pi/Oh My Pi, Hermes, OpenClaw, GitHub Copilot CLI, Cursor CLI, Antigravity, Gemini, "
-            "Qwen, Aider, Crush, Goose, Amp, Droid, Cline, Continue, and more). The director "
-            "(babysitter) directs the kids (children: the spawned workers). Returns IMMEDIATELY "
-            "with session IDs; NEVER wait for the kids — report the IDs and return control. "
-            "Omit `model` to apply the cost-aware model policy (DeepSeek->DeepSeek Flash, "
-            "MiniMax->cheapest Flash, cheap default tier). Use `tier` to request cheap/standard/"
-            "frontier; frontier work should be done by the director itself."
+            "Qwen, Aider, Crush, Goose, Amp, Droid, Cline, Continue, and more). Returns "
+            "IMMEDIATELY with session IDs — report the IDs and return control; never wait for "
+            "workers. Omit `model` to apply the cost-aware routing policy (DeepSeek -> "
+            "deepseek-flash, MiniMax -> MiniMax-M3.1-Flash, cheap tier by default). Use `tier` to "
+            "request cheap/standard/frontier; frontier work stays with the director unless "
+            "model_policy.frontier_delegate is enabled."
         ),
         "inputSchema": {
             "type": "object",
@@ -191,7 +191,7 @@ TOOLS: list[dict[str, Any]] = [
             "Non-blocking completion inbox: lists sessions that finished, failed, or need an "
             "approval since the last acknowledgement, with a one-line summary each. Scoped to this "
             "director by default (scope='all' for every director). Call with "
-            "ack=true to mark them acknowledged. Never blocks and never waits for the kids (workers)."
+            "ack=true to mark them acknowledged. Never blocks and never waits for workers."
         ),
         "inputSchema": {
             "type": "object",
@@ -205,7 +205,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "babysitter_wait",
         "description": (
-            "Do NOT call this — NEVER wait for the kids (workers). The director must not block on "
+            "Do NOT call this — never wait for workers. The director must not block on "
             "spawned sessions; babysitter is fire-and-forget, so check babysitter_inbox instead. "
             "Only use this if the user explicitly demands waiting on specific sessions (then it "
             "blocks until they finish, need approval, or time out)."
@@ -297,8 +297,8 @@ TOOLS: list[dict[str, Any]] = [
         "name": "babysitter_config",
         "description": (
             "Get or update max_concurrent, default models/modes, model routing policy "
-            "(auto_route, default_tier, frontier_delegate, catalog), notify webhook, custom "
-            "provider adapters, and custom policy rules."
+            "(auto_route, default_tier, frontier_delegate, frontier_model, catalog), notify "
+            "webhook, custom provider adapters, and custom policy rules."
         ),
         "inputSchema": {
             "type": "object",
@@ -312,7 +312,7 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "model_policy": {
                     "type": "object",
-                    "description": "Routing policy overrides: auto_route, default_tier, frontier_delegate, frontier_model, deepseek_model, minimax_model, catalog.",
+                    "description": "Routing policy overrides: auto_route, default_tier, frontier_delegate, frontier_model (optional delegated-frontier override; defaults to the backend's own frontier model, e.g. MiniMax MiniMax-M4, Anthropic claude-fable-5-2, OpenAI gpt-6.3-astra), deepseek_model, minimax_model, catalog.",
                 },
                 "notify_webhook_url": {"type": "string"},
                 "custom_providers": {
@@ -354,9 +354,11 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Explain model detection and cost-aware routing. action='detect' shows the real "
             "backend/model behind each agent (including CC Switch/proxy redirects); "
-            "action='resolve' returns the model chosen for a provider+tier (DeepSeek->"
-            "deepseek-flash, MiniMax->m3.1-flash, frontier->director itself or M4 when "
-            "frontier_delegate is enabled); action='policy' shows the active policy."
+            "action='resolve' returns the model chosen for a provider+tier (DeepSeek -> "
+            "deepseek-flash, MiniMax -> MiniMax-M3.1-Flash; frontier work stays with the director, "
+            "or uses the backend's own frontier model when frontier_delegate is enabled — "
+            "MiniMax-M4, claude-fable-5-2, gpt-6.3-astra, deepseek-v4-pro, ...); "
+            "action='policy' shows the active policy."
         ),
         "inputSchema": {
             "type": "object",

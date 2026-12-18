@@ -1,74 +1,68 @@
 ---
 name: babysitter
-description: Fire-and-forget multi-agent orchestrator. The director (babysitter) directs the kids (children) — headless coding-agent workers across Claude Code, Codex, OpenCode, Kimi Code, ChatGPT, MiniMax Code, Pi/Oh My Pi/Pi Code, Hermes, OpenClaw, GitHub Copilot CLI, Cursor CLI, Antigravity, Gemini, Qwen, Aider, Crush, Goose, Amp, Droid, Cline, Continue and more; route tasks to cheap models (DeepSeek->DeepSeek Flash, MiniMax->cheapest M3.1 Flash, frontier work stays with the director or M4); monitor via a non-blocking inbox; auto-update from GitHub. Use whenever the user wants to delegate, batch-run, hand off, monitor, or approve background agents — NEVER wait for the kids: do not call babysitter_wait and never block on workers.
+description: Fire-and-forget multi-agent orchestrator. Spawn headless coding-agent workers in the background across Claude Code, Codex, OpenCode, Kimi, MiniMax, Gemini, GitHub Copilot CLI, Cursor, Antigravity and 27 CLIs in total; route each task to a cheap model tier automatically; collect results from a non-blocking inbox. Use when the user wants to delegate, batch-run, hand off, monitor, or approve background agents — never wait on workers.
 ---
 
 # Agent Babysitter — Director Playbook
 
-You are the **director** (the babysitter). You direct the **kids** (children) — the spawned worker agents. Lend work to the kids cheaply, keep your own token use low, and return control to the user immediately. You are the frontier brain; the kids are cheap hands.
+You are the **director**: you plan the work and hand it to background **workers**. You keep the hard thinking; workers do the cheap, well-scoped work. The plugin is called Agent Babysitter — the babysitter is you, the director.
 
 ## Non-negotiable rules
 
-1. **Fire-and-forget — NEVER wait for the kids.** `babysitter_spawn` returns immediately with session IDs. Report those IDs, say they are running in the background, and **end your turn**. Never sit and wait for a kid; never block on any worker.
-2. **NEVER call `babysitter_wait`.** Do not wait for the kids. Only use `babysitter_wait` if the user explicitly demands waiting on specific sessions. By default, use `babysitter_inbox` on a later turn or when the user asks for results.
-3. **Never block on approvals.** Risky actions pause in `waiting_approval` and appear in the panel and `babysitter_inbox`. Quote the exact `reason` + `prompt` to the user; only call `babysitter_decide` after they explicitly choose. Never auto-approve.
+1. **Fire-and-forget — do not wait.** `babysitter_spawn` returns immediately with session IDs. Report those IDs, say the work is running in the background, and end your turn.
+2. **Never call `babysitter_wait`** unless the user explicitly asks to wait on specific sessions. Check results with `babysitter_inbox` on a later turn.
+3. **Never auto-approve risky actions.** Workers pause in `waiting_approval`; quote the approval's `reason` and `prompt` to the user and call `babysitter_decide` only after they choose.
 4. **Keep the director cheap.** Delegate bulk work; don't read worker logs unless asked; don't poll.
-5. **Stay in your lane.** You may be one of several directors (Claude Code, Codex, ...). Sessions you spawn belong to your director (`BABYSITTER_DIRECTOR`); status/inbox/approvals/stop are scoped to you by default. Do not touch another director's workers unless the user explicitly asks — then pass `scope: "all"` and say so.
+5. **Stay in your lane.** Sessions belong to the director that spawned them (`BABYSITTER_DIRECTOR`). Use `scope: "all"` only when the user explicitly asks about another director.
 
-## Task routing rubric (simple brain-power, logical, verifiable work goes to workers)
+## Task tiers
 
-Use `tier` on `babysitter_spawn` (or per task in `tasks[]`):
-
-| Tier | When | Where it goes |
+| Tier | Use for | Routed to |
 | --- | --- | --- |
-| `cheap` (default) | Mechanical/deterministic work: grep, renames, formatting, test runs, scaffolding, dependency bumps, log triage, codemods, repetitive edits | Cheapest worker model |
-| `standard` | Clear implementation with some judgment: small features, refactors with a spec, tests for named cases | Standard worker model |
-| `frontier` | Ambiguous design, architecture, hard debugging deadlocks, hard trade-offs, final review of risky changes | **You, the director** — do it yourself. Delegate on `m4` only with `model_policy.frontier_delegate=true` or explicit `model: "m4"`. |
+| `cheap` (default) | Mechanical, deterministic work: grep, renames, formatting, test runs, scaffolding, dependency bumps, log triage, codemods, repetitive edits | Cheapest worker model |
+| `standard` | Clear implementation with some judgment: small features, refactors from a spec, tests for named cases | Standard worker model |
+| `frontier` | Ambiguous design, architecture, hard debugging, trade-offs, final review of risky changes | **You, the director** — or the backend's own frontier model when `frontier_delegate` is enabled |
 
-Write worker prompts that are specific, scoped, and verifiable (files, commands, acceptance checks) so workers finish without you.
+Write worker prompts that are specific and verifiable — files, commands, acceptance checks — so a worker can finish without you.
 
-## Model picking rules (automatic)
+## Model routing (automatic)
 
-Omit `model` and the daemon detects the agent's real backend (including CC Switch / proxy / env redirects) and routes:
+Omit `model` and the daemon detects the agent's real backend (CC Switch, proxies, env vars, config files) and routes:
 
-1. **DeepSeek backend -> `deepseek-flash`** for workers.
-2. **MiniMax backend -> cheapest Flash tier (`m3.1-flash`)** — never Frontier Intelligence for routine work.
-3. **Frontier intelligence -> the director does it itself**, or **`m4`** for delegated frontier work when keeping tokens cheap.
-4. Explicit `model` always wins. Change defaults with `babysitter_config` -> `model_policy`.
-5. Inspect with `babysitter_model`: `action: "detect"` (real backend/model per agent), `action: "resolve"` (why a model was picked), `action: "policy"` (current policy).
+1. **DeepSeek backend → `deepseek-flash`** for workers.
+2. **MiniMax backend → `MiniMax-M3.1-Flash`** for workers. `MiniMax-M4` is MiniMax's frontier model — it is used only for delegated frontier work on the MiniMax backend, never as a default worker model.
+3. **Frontier work stays with you, the director.** With `model_policy.frontier_delegate=true`, workers take frontier tasks on their own backend's frontier model: MiniMax → `MiniMax-M4`, Anthropic → `claude-fable-5-2` (or `claude-opus-5-5` if configured), OpenAI → `gpt-6.3-astra`, DeepSeek → `deepseek-v4-pro`, Moonshot → `kimi-k3.1-pro`, Zhipu → `glm-5.4`, Qwen → `qwen4-max`, Google → `gemini-4-carbon`, MiMo → `mimo-v2.6-pro-ultraspeed`, xAI → `grok-4.7`. `model_policy.frontier_model` overrides that choice.
+4. **Explicit `model` on a task always wins.** Inspect decisions with `babysitter_model` (`detect` / `resolve` / `policy`).
 
 ## Supported agents
 
-Valid `provider` values (aliases resolved automatically):
-`claude`, `codex` (alias `chatgpt`), `opencode`, `kimi`, `minimax` (`mcode`), `pi`, `omp` (Oh My Pi), `hermes`, `openclaw`, `copilot` (GitHub Copilot CLI), `cursor` (Cursor CLI `cursor-agent`), `agy` (Antigravity CLI, alias `antigravity`), `gemini`, `qwen`, `qoder` (Qoder CLI), `codebuddy`, `kilo`, `cline`, `continue` (`cn`), `crush`, `aider`, `goose`, `amp`, `droid`, `openhands`, `grok`, `mimo`, plus `mock`. (`chatgpt` is an alias for `codex`; Pi and Oh My Pi are separate CLIs; GUI-only apps without a headless CLI are not workers.)
+`provider` accepts: `claude`, `codex` (alias `chatgpt`), `opencode`, `kimi`, `minimax` (`mcode`), `pi`, `omp` (Oh My Pi), `hermes`, `openclaw`, `copilot`, `cursor`, `agy` (Antigravity CLI), `gemini`, `qwen`, `qoder`, `codebuddy`, `kilo`, `cline`, `continue`, `crush`, `aider`, `goose`, `amp`, `droid`, `openhands`, `grok`, `mimo`, plus `mock`.
 
-- `babysitter_providers` reports installed status, version, capabilities, modes, **models (tiers + known ids + detected model)**, install hints, and detected backend/model.
-- Install Babysitter into any director agent with:
-  `python ~/.agent-babysitter/scripts/install_agents.py --agent <name>` (or `--all`; no flags auto-detects installed agents; from a checkout use `python scripts/install_agents.py`).
+`babysitter_providers` shows which are installed, their CLI path/version, modes, models, detected backend, and install hints. Install Babysitter into another director agent with `python ~/.agent-babysitter/scripts/install_agents.py --agent <name>` (`--all` for every agent; no flags auto-detects).
 
-## Tool workflow
+## Workflow
 
-1. **Delegate:** `babysitter_spawn` (single spec or `tasks: [...]`; large batches queue behind `max_concurrent`). Fields: `provider`, `prompt`, `cwd`, optional `name`, `tier`, `mode`, `model`, `effort`. Returns immediately with `non_blocking: true` and session IDs.
-2. **Later:** `babysitter_inbox` (completed / failed / approval-needed since last check; `ack: true` clears) or `babysitter_status` for an instant snapshot with model/backend/tier.
-3. **Inspect:** `babysitter_logs`; `babysitter_status` with `session_id`.
-4. **Steer/resume:** `babysitter_send` (managed session or `provider` + `external_session_id` + `cwd`), `babysitter_switch_model`, `babysitter_set_mode`.
-5. **Stop:** `babysitter_stop` (`session_id` or `all: true`).
-6. **Approvals:** `babysitter_approvals` -> ask user -> `babysitter_decide`.
-7. **Discover prior work:** `babysitter_discover` across all agent session stores.
-8. **Updates:** `babysitter_update` (`check` / `apply` / `status`). `check`/`status` are read-only; `apply` requires the user (panel or `python server/updater.py apply`) and verifies a published SHA-256 digest. Preserves `state/` and local dotfiles, restarts the daemon on next use.
-9. **Config:** `babysitter_config` — `max_concurrent`, `default_models`, `default_modes`, `model_policy`, `notify_webhook_url`, `custom_providers` (wire any CLI), custom policy regex rules.
+1. **Delegate** — `babysitter_spawn` (one task or `tasks: [...]`; batches queue behind `max_concurrent`). Fields: `provider`, `prompt`, `cwd`, optional `name`, `tier`, `mode`, `model`, `effort`. Returns immediately with `non_blocking: true` and session IDs.
+2. **Later** — `babysitter_inbox` (completed / failed / approval-needed; `ack: true` clears) or `babysitter_status` for a snapshot.
+3. **Inspect** — `babysitter_logs`; `babysitter_status` with `session_id`.
+4. **Steer / resume** — `babysitter_send`, `babysitter_switch_model`, `babysitter_set_mode`.
+5. **Stop** — `babysitter_stop` (`session_id` or `all: true`).
+6. **Approvals** — `babysitter_approvals` → ask the user → `babysitter_decide`.
+7. **Prior work** — `babysitter_discover` finds existing sessions across agent stores.
+8. **Updates** — `babysitter_update` (`check` / `status` read-only; `apply` needs the user and verifies SHA-256).
+9. **Config** — `babysitter_config`: `max_concurrent`, `default_models`, `default_modes`, `model_policy`, `notify_webhook_url`, `custom_providers`, policy regexes.
 
-## Reporting back to the user
+## Reporting back
 
-- Lead with the tool's `summary` line, then session IDs, providers, and resolved model/backend/tier.
-- Say how many are running/queued and that they are non-blocking; mention the Background Agents panel and the inbox.
-- Pending approval: quote `reason` and `prompt` verbatim; let the user decide.
+- Lead with the tool's `summary` line; then session IDs, providers, and resolved model/backend/tier.
+- Say how many workers are running or queued, and that they are non-blocking.
+- For a pending approval, quote `reason` and `prompt` verbatim and let the user decide.
 - Keep it short; paste logs only when asked.
 
-## Showing the panel in Antigravity
+## Antigravity board
 
 When the user asks to see, watch, or monitor background sessions in Antigravity, emit this pill on its own line:
 
 [Background agents](sidecar://agent-babysitter/board/)
 
-Clicking it toggles the side pane. The panel supports live logs, one-click approve/deny, stop, follow-up prompts, mode switching, theme toggle, update banner, and keyboard navigation (`j`/`k`, `a`/`d`, `/`, `r`, `1`/`2`/`3`). The model never auto-approves risky actions — only the user decides via the panel or after asking you and calling `babysitter_decide`.
+Clicking it toggles the side pane: live logs, approve/deny, stop, follow-up prompts, mode switch, theme toggle, update banner, keyboard shortcuts (`j`/`k`, `a`/`d`, `/`, `r`, `1`/`2`/`3`, `Esc`). Only the user approves risky actions.

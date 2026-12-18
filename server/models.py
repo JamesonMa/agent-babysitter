@@ -4,11 +4,14 @@ Agents can be redirected behind the scenes (CC Switch, proxy base URLs, custom
 settings). This module resolves what backend/model an agent is *actually*
 using, then picks the cheapest model that fits the requested task tier:
 
-1. DeepSeek backend -> ``deepseek-flash``.
-2. MiniMax backend -> the cheapest Flash tier (``m3.1-flash``).
-3. Frontier intelligence -> handled by the director itself; if delegation is
-   explicitly allowed, it falls back to ``m4`` instead of burning frontier
-   tokens on routine workers.
+1. DeepSeek backend -> ``deepseek-flash`` (DeepSeek V4.1 Flash).
+2. MiniMax backend -> the cheapest Flash tier (``MiniMax-M3.1-Flash``).
+3. Frontier intelligence -> handled by the director itself. If delegation is
+   explicitly enabled (``frontier_delegate``), the worker uses its own
+   backend's frontier model: MiniMax -> ``MiniMax-M4``, Anthropic ->
+   ``claude-fable-5-2``, OpenAI -> ``gpt-6.3-astra``, DeepSeek ->
+   ``deepseek-v4-pro``, etc. An explicit ``frontier_model`` policy value
+   overrides that choice.
 """
 
 from __future__ import annotations
@@ -16,6 +19,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -28,6 +32,8 @@ BACKENDS = (
     "zhipu",
     "qwen",
     "google",
+    "mimo",
+    "xai",
     "openrouter",
     "local",
     "unknown",
@@ -35,15 +41,19 @@ BACKENDS = (
 
 TIERS = ("cheap", "standard", "frontier")
 
+# Current model ids (December 2026). Keep these real: every id below is the
+# exact string the vendor's API expects.
 DEFAULT_CATALOG: dict[str, dict[str, str | None]] = {
-    "anthropic": {"cheap": "haiku", "standard": "sonnet", "frontier": "opus"},
-    "openai": {"cheap": "gpt-5-mini", "standard": "gpt-5", "frontier": "o3"},
-    "deepseek": {"cheap": "deepseek-flash", "standard": "deepseek-flash", "frontier": "deepseek-reasoner"},
-    "minimax": {"cheap": "m3.1-flash", "standard": "m3.1-flash", "frontier": "m4"},
-    "moonshot": {"cheap": "kimi-flash", "standard": "kimi-k2", "frontier": "kimi-k2-thinking"},
-    "zhipu": {"cheap": "glm-4-flash", "standard": "glm-4.5", "frontier": "glm-4.5"},
-    "qwen": {"cheap": "qwen-flash", "standard": "qwen-plus", "frontier": "qwen-max"},
-    "google": {"cheap": "gemini-flash", "standard": "gemini-pro", "frontier": "gemini-pro"},
+    "anthropic": {"cheap": "claude-haiku-5-5", "standard": "claude-sonnet-5-5", "frontier": "claude-fable-5-2"},
+    "openai": {"cheap": "gpt-6-luna", "standard": "gpt-6.2-sol", "frontier": "gpt-6.3-astra"},
+    "deepseek": {"cheap": "deepseek-flash", "standard": "deepseek-flash", "frontier": "deepseek-v4-pro"},
+    "minimax": {"cheap": "MiniMax-M3.1-Flash", "standard": "MiniMax-M3.1-Flash", "frontier": "MiniMax-M4"},
+    "moonshot": {"cheap": "kimi-k3.1-pro", "standard": "kimi-k3.1-pro", "frontier": "kimi-k3.1-pro"},
+    "zhipu": {"cheap": "glm-5.3-flash", "standard": "glm-5.3", "frontier": "glm-5.4"},
+    "qwen": {"cheap": "qwen3.8-flash", "standard": "qwen3.7-plus", "frontier": "qwen4-max"},
+    "google": {"cheap": "gemini-4-hydrogen", "standard": "gemini-4-neon", "frontier": "gemini-4-carbon"},
+    "mimo": {"cheap": "mimo-v2.6-flash", "standard": "mimo-v2.6-pro", "frontier": "mimo-v2.6-pro-ultraspeed"},
+    "xai": {"cheap": "grok-4.3", "standard": "grok-4.6", "frontier": "grok-4.7"},
     "openrouter": {"cheap": None, "standard": None, "frontier": None},
     "local": {"cheap": None, "standard": None, "frontier": None},
     "unknown": {"cheap": None, "standard": None, "frontier": None},
@@ -53,23 +63,37 @@ DEFAULT_POLICY: dict[str, Any] = {
     "auto_route": True,
     "default_tier": "cheap",
     "frontier_delegate": False,
-    "frontier_model": "m4",
+    # None = use the backend's own frontier model (MiniMax -> MiniMax-M4,
+    # Anthropic -> claude-fable-5-2, OpenAI -> gpt-6.3-astra, ...).
+    "frontier_model": None,
     "deepseek_model": "deepseek-flash",
-    "minimax_model": "m3.1-flash",
+    "minimax_model": "MiniMax-M3.1-Flash",
     "catalog": {},
 }
 
-# Known model ids per backend (the tier catalog above plus commonly accepted
-# siblings). Exposed on every provider in `babysitter_providers` and the board.
+# Known model ids per backend (the tier catalog above plus siblings currently
+# served). Exposed on every provider in `babysitter_providers` and the board.
 KNOWN_MODELS: dict[str, tuple[str, ...]] = {
-    "anthropic": ("haiku", "sonnet", "opus"),
-    "openai": ("gpt-5-mini", "gpt-5", "o3", "gpt-5-codex"),
-    "deepseek": ("deepseek-flash", "deepseek-chat", "deepseek-reasoner"),
-    "minimax": ("m3.1-flash", "m3.1", "m4"),
-    "moonshot": ("kimi-flash", "kimi-k2", "kimi-k2-thinking"),
-    "zhipu": ("glm-4-flash", "glm-4.5"),
-    "qwen": ("qwen-flash", "qwen-plus", "qwen-max"),
-    "google": ("gemini-flash", "gemini-pro"),
+    "anthropic": (
+        "claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5",
+        "claude-opus-5", "claude-sonnet-5", "claude-haiku-4-5",
+    ),
+    "openai": (
+        "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol",
+        "gpt-6.1-terra", "gpt-6-luna", "gpt-6-sol", "gpt-6-astra",
+    ),
+    "deepseek": ("deepseek-flash", "deepseek-v4-pro"),
+    "minimax": ("MiniMax-M4", "MiniMax-M4-Highspeed", "MiniMax-M3.1-Flash", "MiniMax-M3"),
+    "moonshot": ("kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "kimi-k3"),
+    "zhipu": ("glm-5.4", "glm-5.3", "glm-5.3-flash", "glm-5.3-flashx", "glm-5v-turbo", "glm-5-turbo"),
+    "qwen": ("qwen4-max", "qwen3.8-max", "qwen3.8-flash", "qwen3.7-plus", "qwen3.7-flash", "qwen3-coder-flash"),
+    "google": ("gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-4-argon"),
+    "mimo": ("mimo-v2.6-flash", "mimo-v2.6-pro", "mimo-v2.6-pro-ultraspeed"),
+    "xai": (
+        "grok-4.7", "grok-4.6", "grok-4.5", "grok-4.3",
+        "grok-4.20-multi-agent-0309", "grok-4.20-0309-reasoning",
+        "grok-4.20-0309-non-reasoning",
+    ),
     "openrouter": ("openrouter/auto",),
     "local": ("local",),
     "unknown": (),
@@ -80,9 +104,11 @@ _BACKEND_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("deepseek", re.compile(r"deepseek", re.IGNORECASE)),
     ("minimax", re.compile(r"minimax|minimaxi", re.IGNORECASE)),
     ("moonshot", re.compile(r"moonshot|kimi", re.IGNORECASE)),
-    ("zhipu", re.compile(r"zhipu|bigmodel|glm-", re.IGNORECASE)),
+    ("zhipu", re.compile(r"zhipu|bigmodel|glm-|z\.ai", re.IGNORECASE)),
     ("qwen", re.compile(r"dashscope|qwen", re.IGNORECASE)),
     ("google", re.compile(r"generativelanguage|gemini", re.IGNORECASE)),
+    ("mimo", re.compile(r"xiaomi|mimo-", re.IGNORECASE)),
+    ("xai", re.compile(r"x\.ai|xai|grok-", re.IGNORECASE)),
     ("openrouter", re.compile(r"openrouter", re.IGNORECASE)),
     ("anthropic", re.compile(r"anthropic|claude", re.IGNORECASE)),
     ("openai", re.compile(r"openai|chatgpt|gpt-|o[134]-|codex", re.IGNORECASE)),
@@ -99,6 +125,8 @@ _NATIVE_BACKEND: dict[str, str] = {
     "agy": "google",
     "qwen": "qwen",
     "copilot": "openai",
+    "mimo": "mimo",
+    "grok": "xai",
 }
 
 _MODEL_KEYS = (
@@ -246,6 +274,136 @@ def _cc_switch_hints(provider: str, home: Path) -> list[str]:
     return unique[:40]
 
 
+# CC Switch v4 stores providers in SQLite instead of config.json.
+_CC_SWITCH_APP_TYPES: dict[str, tuple[str, ...]] = {
+    "claude": ("claude",),
+    "claude-code": ("claude",),
+    "claude-desktop": ("claude-desktop",),
+    "codex": ("codex",),
+    "chatgpt": ("codex",),
+    "kimi": ("kimi",),
+    "kimi-code": ("kimi",),
+    "minimax": ("minimax",),
+    "gemini": ("gemini",),
+    "agy": ("agy",),
+    "antigravity": ("agy",),
+    "grok": ("grokbuild",),
+    "opencode": ("opencode",),
+    "hermes": ("hermes",),
+    "openclaw": ("openclaw",),
+}
+
+_SECRET_KEY_HINTS = ("key", "token", "secret", "password", "auth", "oauth", "credential")
+
+
+def _provider_config_hints(settings_config: Any) -> list[str]:
+    """Model/URL strings from one CC Switch provider entry, skipping secrets."""
+    if not isinstance(settings_config, dict):
+        return []
+    out: list[str] = []
+
+    def visit(value: Any, depth: int = 0) -> None:
+        if depth > 4:
+            return
+        if isinstance(value, str):
+            if "\n" in value:
+                out.extend(_extract_toml_values(value).values())
+            elif value.strip() and len(value) < 300:
+                out.append(value.strip())
+        elif isinstance(value, dict):
+            for k2, v2 in value.items():
+                if any(tok in str(k2).lower() for tok in _SECRET_KEY_HINTS):
+                    continue
+                if isinstance(k2, str) and len(k2) < 120:
+                    # Model ids appear as keys in some CC Switch configs.
+                    out.append(k2.strip())
+                visit(v2, depth + 1)
+        elif isinstance(value, list):
+            for item in value[:25]:
+                visit(item, depth + 1)
+
+    for k, v in settings_config.items():
+        if any(tok in str(k).lower() for tok in _SECRET_KEY_HINTS):
+            continue
+        visit(v)
+    seen: set[str] = set()
+    uniq: list[str] = []
+    for h in out:
+        if h and h not in seen:
+            seen.add(h)
+            uniq.append(h)
+    return uniq[:60]
+
+
+def _cc_switch_db_hints(provider: str, home: Path) -> list[str]:
+    """Hints from CC Switch v4's database (~/.cc-switch/cc-switch.db)."""
+    db_path = home / ".cc-switch" / "cc-switch.db"
+    if not db_path.is_file():
+        return []
+    app_types = _CC_SWITCH_APP_TYPES.get(provider, (provider,))
+    current_id: str | None = None
+    settings_raw = _read_text(home / ".cc-switch" / "settings.json")
+    if settings_raw:
+        try:
+            settings = json.loads(settings_raw)
+            if isinstance(settings, dict):
+                for app_type in app_types:
+                    parts = app_type.replace("_", "-").split("-")
+                    key = "currentProvider" + "".join(p.capitalize() for p in parts)
+                    val = settings.get(key)
+                    if isinstance(val, str) and val:
+                        current_id = val
+                        break
+        except json.JSONDecodeError:
+            pass
+    try:
+        uri = f"file:{db_path.as_posix()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=0.5)
+    except sqlite3.Error:
+        return []
+    try:
+        conn.row_factory = sqlite3.Row
+        placeholders = ",".join("?" for _ in app_types)
+        rows = conn.execute(
+            f"SELECT id, settings_config, is_current, category FROM providers "
+            f"WHERE app_type IN ({placeholders})",
+            app_types,
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+    if not rows:
+        return []
+    chosen = None
+    if current_id:
+        chosen = next((r for r in rows if r["id"] == current_id), None)
+    if chosen is None:
+        chosen = next((r for r in rows if r["is_current"]), None)
+    if chosen is None:
+        chosen = next((r for r in rows if r["category"] == "official"), None)
+    if chosen is None and len(rows) == 1:
+        chosen = rows[0]
+    if chosen is None:
+        return []
+    try:
+        settings_config = json.loads(chosen["settings_config"] or "{}")
+    except (json.JSONDecodeError, TypeError):
+        return []
+    return _provider_config_hints(settings_config)
+
+
+def _cc_switch(provider: str, home: Path) -> tuple[list[str], str | None]:
+    """Hints + source label from CC Switch (legacy config.json, else v4 DB)."""
+    hints = _cc_switch_hints(provider, home)
+    if hints:
+        return hints, "~/.cc-switch/config.json"
+    hints = _cc_switch_db_hints(provider, home)
+    if hints:
+        return hints, "~/.cc-switch/cc-switch.db"
+    return [], None
+
+
 def _env_hints(provider: str, env: Mapping[str, str]) -> list[str]:
     keys: list[str] = []
     prefix = provider.upper().replace("-", "_")
@@ -291,10 +449,13 @@ def detect_for_provider(
 
     detected_model: str | None = None
     config_hints: list[str] = []
+    cc_hints: list[str] = []
+    cc_sources: list[str] = []
 
     if provider in ("claude", "claude-code"):
         settings_path = home_path / ".claude" / "settings.json"
         raw = _read_text(settings_path)
+        env_block: dict[str, Any] = {}
         if raw:
             try:
                 settings = json.loads(raw)
@@ -314,10 +475,17 @@ def detect_for_provider(
                 config_hints.append(raw[:2000])
             if config_hints or detected_model:
                 sources.append("~/.claude/settings.json")
-        cc = _cc_switch_hints(provider, home_path)
+        # Claude Code stores aliases ("sonnet") when a gateway is configured;
+        # resolve the alias through ANTHROPIC_DEFAULT_<ALIAS>_MODEL.
+        if isinstance(detected_model, str) and detected_model.strip().lower() in ("haiku", "sonnet", "opus", "fable"):
+            alias_key = f"ANTHROPIC_DEFAULT_{detected_model.strip().upper()}_MODEL"
+            mapped = env_block.get(alias_key) or env.get(alias_key)
+            if isinstance(mapped, str) and mapped.strip():
+                detected_model = mapped.strip()
+        cc, cc_source = _cc_switch(provider, home_path)
         if cc:
-            config_hints.extend(cc)
-            sources.append("~/.cc-switch/config.json")
+            cc_hints.extend(cc)
+            cc_sources.append(cc_source)
     elif provider in ("codex", "chatgpt"):
         codex_cfg = home_path / ".codex" / "config.toml"
         raw = _read_text(codex_cfg)
@@ -327,10 +495,10 @@ def detect_for_provider(
             detected_model = vals.get("model") or detected_model
             if vals:
                 sources.append("~/.codex/config.toml")
-        cc = _cc_switch_hints(provider, home_path)
+        cc, cc_source = _cc_switch(provider, home_path)
         if cc:
-            config_hints.extend(cc)
-            sources.append("~/.cc-switch/config.json")
+            cc_hints.extend(cc)
+            cc_sources.append(cc_source)
     else:
         # Generic provider config directory: ~/.<provider>/config.{json,toml}
         pdir = home_path / f".{provider}"
@@ -360,10 +528,10 @@ def detect_for_provider(
                 config_hints.extend(vals.values())
                 detected_model = vals.get("model") or detected_model
             sources.append(f"~/.{provider}/{name}")
-        cc = _cc_switch_hints(provider, home_path)
+        cc, cc_source = _cc_switch(provider, home_path)
         if cc:
-            config_hints.extend(cc)
-            sources.append("~/.cc-switch/config.json")
+            cc_hints.extend(cc)
+            cc_sources.append(cc_source)
 
     # Env var model wins as the detected model when set (provider's own keys only).
     prefix = provider.upper().replace("-", "_")
@@ -378,8 +546,18 @@ def detect_for_provider(
             detected_model = env[key]
             break
 
+    # The live config files are the source of truth for what the CLI will read.
+    # CC Switch hints fill in when the files say nothing — or when the files
+    # point at the CC Switch local proxy (backend "local"), whose database
+    # knows the real upstream.
     all_hints = hints + config_hints
     backend = fingerprint_backend(*all_hints)
+    if cc_hints and backend in ("unknown", "local"):
+        cc_backend = fingerprint_backend(*cc_hints)
+        if cc_backend != "unknown":
+            backend = cc_backend
+            all_hints = all_hints + cc_hints
+            sources.extend(cc_sources)
     if backend == "unknown":
         backend = _NATIVE_BACKEND.get(provider, "unknown")
 
@@ -389,11 +567,16 @@ def detect_for_provider(
             lower = hint.lower()
             if "://" in hint or lower.startswith(("http:", "https:", "api.", "www.")):
                 continue
-            if any(pat in lower for pat in ("deepseek", "minimax", "kimi", "glm-", "qwen", "gpt-", "claude", "gemini")):
-                if "/" in hint and not any(p in lower for p in ("deepseek/", "minimax/", "moonshot/", "zhipu/", "qwen/", "openai/", "anthropic/", "google/", "openrouter/")):
+            if any(pat in lower for pat in ("deepseek", "minimax", "kimi", "glm-", "qwen", "gpt-", "claude", "gemini", "mimo-", "grok-")):
+                if "/" in hint and not any(p in lower for p in ("deepseek/", "minimax/", "moonshot/", "zhipu/", "qwen/", "openai/", "anthropic/", "google/", "mimo/", "xai/", "openrouter/")):
                     continue
                 detected_model = hint.strip()
                 break
+
+    # Claude Code writes extended-context suffixes like "deepseek-flash[1M]";
+    # the API model id itself is the bare name.
+    if isinstance(detected_model, str):
+        detected_model = re.sub(r"\[[^\]]{1,12}\]$", "", detected_model).strip() or detected_model
 
     return {
         "provider": provider,
@@ -481,22 +664,41 @@ def resolve_model(
         }
 
     if tier == "frontier":
-        if pol.get("frontier_delegate"):
-            model = str(pol.get("frontier_model") or "m4")
+        catalog = pol.get("catalog") or DEFAULT_CATALOG
+        backend_frontier = (catalog.get(backend) or {}).get("frontier")
+        delegate_model = pol.get("frontier_model") or backend_frontier
+        if pol.get("frontier_delegate") and delegate_model:
             return {
                 "provider": provider,
                 "backend": backend,
                 "detected_model": detection["detected_model"],
                 "source": detection["source"],
                 "tier": tier,
-                "model": model,
+                "model": str(delegate_model),
                 "owner": "worker",
-                "rule": "frontier_m4_fallback",
+                "rule": "frontier_delegate",
                 "reason": (
-                    "Frontier intelligence is delegated only because "
-                    "model_policy.frontier_delegate is enabled; using M4 to keep tokens cheap."
+                    "Frontier work delegated to the worker's own backend frontier model "
+                    f"({delegate_model}); set model_policy.frontier_model to override."
                 ),
             }
+        if pol.get("frontier_delegate"):
+            reason = (
+                "Frontier intelligence stays with the director: this backend has no "
+                "frontier model in the catalog. Pass an explicit model or set "
+                "model_policy.frontier_model."
+            )
+        else:
+            hint = (
+                f" (on {backend} that is {backend_frontier})"
+                if backend_frontier
+                else ""
+            )
+            reason = (
+                "Frontier intelligence should be handled by the director itself. "
+                "Set model_policy.frontier_delegate=true to let workers use their own "
+                f"backend's frontier model{hint}, or pass an explicit model."
+            )
         return {
             "provider": provider,
             "backend": backend,
@@ -506,10 +708,7 @@ def resolve_model(
             "model": None,
             "owner": "director",
             "rule": "frontier_director",
-            "reason": (
-                "Frontier intelligence should be handled by the director itself. "
-                "Enable model_policy.frontier_delegate to delegate on M4 instead."
-            ),
+            "reason": reason,
         }
 
     if backend == "deepseek":
@@ -527,7 +726,7 @@ def resolve_model(
         }
 
     if backend == "minimax":
-        model = str(pol.get("minimax_model") or "m3.1-flash")
+        model = str(pol.get("minimax_model") or "MiniMax-M3.1-Flash")
         return {
             "provider": provider,
             "backend": backend,
@@ -537,7 +736,7 @@ def resolve_model(
             "model": model,
             "owner": "worker",
             "rule": "minimax_cheapest_flash",
-            "reason": "MiniMax backend detected: use the cheapest Flash tier (m3.1-flash).",
+            "reason": "MiniMax backend detected: use the cheapest Flash tier (MiniMax-M3.1-Flash).",
         }
 
     catalog = pol.get("catalog") or DEFAULT_CATALOG
@@ -588,12 +787,13 @@ def models_for_backend(
         if backend == "deepseek":
             model: str | None = str(pol.get("deepseek_model") or "deepseek-flash")
         elif backend == "minimax":
-            model = str(pol.get("minimax_model") or "m3.1-flash")
+            model = str(pol.get("minimax_model") or "MiniMax-M3.1-Flash")
         else:
             model = entries.get(tier) or entries.get("cheap")
         tiers[tier] = model
     delegate = bool(pol.get("frontier_delegate"))
-    frontier_model = str(pol.get("frontier_model") or "m4")
+    frontier_model = pol.get("frontier_model") or entries.get("frontier")
+    frontier_model = str(frontier_model) if frontier_model else None
     tiers["frontier"] = frontier_model if delegate else None
     known: list[str] = list(KNOWN_MODELS.get(backend, ()))
     if backend in ("deepseek", "minimax"):
@@ -610,7 +810,7 @@ def models_for_backend(
         "known": known,
         "detected_model": detected_model,
         "frontier": {
-            "owner": "worker" if delegate else "director",
+            "owner": "worker" if (delegate and frontier_model) else "director",
             "delegate_model": frontier_model,
         },
     }

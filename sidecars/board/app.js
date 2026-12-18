@@ -22,7 +22,7 @@ const FALLBACK_CATALOG = [
       default: [], plan: ['--permission-mode', 'plan'], manual: ['--permission-mode', 'default'],
       edits: ['--permission-mode', 'acceptEdits'], auto: ['--permission-mode', 'auto'],
     },
-    models: { backend: 'anthropic', tiers: { cheap: 'haiku', standard: 'sonnet', frontier: null }, known: ['haiku', 'sonnet', 'opus'], frontier: { owner: 'director', delegate_model: 'm4' } },
+    models: { backend: 'anthropic', tiers: { cheap: 'claude-haiku-5-5', standard: 'claude-sonnet-5-5', frontier: null }, known: ['claude-fable-5-2', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-opus-5', 'claude-sonnet-5'], frontier: { owner: 'director', delegate_model: 'claude-fable-5-2' } },
   },
   {
     name: 'codex', display_name: 'OpenAI Codex', modes: ['default', 'plan', 'manual', 'edits', 'auto'],
@@ -33,7 +33,7 @@ const FALLBACK_CATALOG = [
       edits: ['-s', 'workspace-write', '-c', 'approval_policy="never"'],
       auto: ['--approve-for-me'],
     },
-    models: { backend: 'openai', tiers: { cheap: 'gpt-5-mini', standard: 'gpt-5', frontier: null }, known: ['gpt-5-mini', 'gpt-5', 'o3', 'gpt-5-codex'], frontier: { owner: 'director', delegate_model: 'm4' } },
+    models: { backend: 'openai', tiers: { cheap: 'gpt-6-luna', standard: 'gpt-6.2-sol', frontier: null }, known: ['gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-luna', 'gpt-6-astra'], frontier: { owner: 'director', delegate_model: 'gpt-6.3-astra' } },
   },
   {
     name: 'opencode', display_name: 'OpenCode', modes: ['default', 'plan', 'auto'],

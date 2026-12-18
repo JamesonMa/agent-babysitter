@@ -306,9 +306,7 @@ class SessionManager:
             decision = models.resolve_model(provider, tier=chosen_tier, policy=policy)
             if decision["owner"] == "director":
                 raise ValueError(
-                    f"Task is frontier tier for provider '{provider}': {decision['reason']} "
-                    "Pass an explicit model (for example 'm4') or set "
-                    "model_policy.frontier_delegate=true to delegate on M4."
+                    f"Task is frontier tier for provider '{provider}': {decision['reason']}"
                 )
         else:
             backend = models.detect_for_provider(provider)["backend"]

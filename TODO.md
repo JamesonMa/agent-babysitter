@@ -1,4 +1,4 @@
-# Agent Babysitter — Project TODO (v2.0.0 status)
+# Agent Babysitter — Project TODO (v2.0.1 status)
 
 Legend: `[x]` shipped & tested, `[~]` partially shipped, `[ ]` deferred.
 
@@ -8,7 +8,7 @@ Legend: `[x]` shipped & tested, `[~]` partially shipped, `[ ]` deferred.
 - [x] Non-blocking completion inbox (`babysitter_inbox`, `ack` clears) + optional webhook (`notify_webhook_url`).
 - [x] Task-router rubric + `tier` (`cheap` / `standard` / `frontier`) in skills, spawn, send, config.
 - [x] Async approvals never block the director.
-- [~] Guardrails: `max_turns` per-session cap shipped; token/cost accounting deferred (CLI streams don't expose reliable usage across all 25 providers).
+- [~] Guardrails: `max_turns` per-session cap shipped; token/cost accounting deferred (CLI streams don't expose reliable usage across all 27 providers).
 
 ## 1. Auto-updater — DONE
 - [x] Single `VERSION` source (2.0.0) + manifests in sync; version in `/health`/state.
@@ -32,7 +32,7 @@ Legend: `[x]` shipped & tested, `[~]` partially shipped, `[ ]` deferred.
 ## 3. Model detection & model-picking rules — DONE
 - [x] Effective-config resolver: env vars, `~/.claude/settings.json`, `~/.codex/config.toml`, `~/.cc-switch/config.json`, `~/.<provider>/config.*`.
 - [x] Backend fingerprinting (deepseek/minimax/moonshot/zhipu/qwen/google/openrouter/anthropic/openai/local).
-- [x] Rule 1: DeepSeek → `deepseek-flash`. Rule 2: MiniMax → cheapest `m3.1-flash`. Rule 3: frontier → director itself, `m4` only when explicitly delegated (`frontier_delegate` or explicit model). Rule 4: cheap default workers.
+- [x] Rule 1: DeepSeek → `deepseek-flash`. Rule 2: MiniMax → `MiniMax-M3.1-Flash`. Rule 3: frontier → director itself; with `frontier_delegate`, workers use their own backend's frontier model (MiniMax → `MiniMax-M4`, Anthropic → `claude-fable-5-2`, OpenAI → `gpt-6.3-astra`, DeepSeek → `deepseek-v4-pro`, …). Rule 4: cheap default workers.
 - [x] Configurable `model_policy` (auto_route, default_tier, frontier_delegate, frontier_model, deepseek_model, minimax_model, catalog) + routing decision logged per session.
 - [x] `babysitter_model` (`detect` / `resolve` / `policy`) + tests including CC Switch redirects.
 - [x] Per-provider `models` metadata everywhere (`provider_catalog`, `provider_info`, `babysitter_providers`, board legend): `{backend, tiers: cheap/standard/frontier, known, detected_model, frontier owner/delegate}`.
@@ -41,7 +41,7 @@ Legend: `[x]` shipped & tested, `[~]` partially shipped, `[ ]` deferred.
 ## 4. UX enhancement — DONE
 - [x] Root-caused & fixed "gray until hover": removed host `--background`/`--foreground` leakage, explicit complete light/dark palettes, resting-state contrast, repaint invalidation for WebView stale paints.
 - [x] WCAG contrast verified programmatically for all tokens (fg/muted/status/provider colors) in both themes.
-- [x] Provider colors for all 25 providers; status-tinted cards; inline glyphs; hover only intensifies.
+- [x] Provider colors for all 27 providers; status-tinted cards; inline glyphs; hover only intensifies.
 - [x] Theme toggle (persisted), compact density toggle (persisted), version tag, update banner with Install button.
 - [x] Keyboard shortcuts (`j`/`k`, `a`/`d`, `/`, `r`, `1`/`2`/`3`, `Esc`), focus-visible, ARIA, `prefers-reduced-motion`, scroll preservation, dynamic provider pills + mode/install legend.
 - [x] Model/backend/tier shown on cards (title tooltip); live logs + incremental append.
@@ -77,3 +77,10 @@ Legend: `[x]` shipped & tested, `[~]` partially shipped, `[ ]` deferred.
 - External logs restricted to session stores with bounded tail; daemon wait/update timeouts fixed; idle-exit protects active work; malformed JSON handled; POSIX token perms tightened.
 - Installer: BOM/JSONC-safe merges, refuses invalid config overwrite, Codex TOML structural replace + validation, all 27 providers accepted, Gemini/Antigravity auto-detect fixed, Zed env + doctor, verify_mcp timeout, no `.ppt` copy, state migration.
 - Board: audit log events rendered, responsive row header, spawn-error handled in sidecar, hidden-approval shortcut bug fixed, action error persists, mode select reverts on failure, history badge colors, legend modes/key, contrast AA, host theme payload, ARIA tabs.
+
+## 9. v2.0.1 — real model catalog, CC Switch v4, docs
+- [x] `DEFAULT_CATALOG` / `KNOWN_MODELS` updated to real December 2026 model ids, audited against vendor docs on Dec 18: Claude 5 (`claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-fable-5-2`, with `claude-opus-5-5` as sibling), GPT-6 (`gpt-6-luna`, `gpt-6.2-sol`, `gpt-6.3-astra`, `gpt-6.2-astra`, `gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6-sol`), DeepSeek (`deepseek-flash`, `deepseek-v4-pro` — removed `deepseek-reasoner`), MiniMax (`MiniMax-M3.1-Flash`, `MiniMax-M4`, `MiniMax-M4-Highspeed`), Kimi (`kimi-k3.1-pro`, `kimi-k3`), GLM (`glm-5.3-flash`, `glm-5.3`, `glm-5.4`, `glm-5.3-flashx`, `glm-5-turbo`, `glm-5v-turbo`), Qwen (`qwen3.8-flash`, `qwen3.7-plus`, `qwen4-max`), Gemini 4 (`gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-argon`), MiMo v2.6, Grok (`grok-4.3`/`4.6`/`4.7`, siblings `grok-4.5` and 4.20 variants). Added `mimo` and `xai` backends.
+- [x] Frontier delegation uses each backend's own frontier model; `frontier_model` defaults to unset, so MiniMax's M4 is never sent to other backends. Removed the `frontier_m4_fallback` rule.
+- [x] CC Switch v4 detection: reads `~/.cc-switch/cc-switch.db` (SQLite) + `settings.json` when the legacy `config.json` is absent; strips Claude Code's `[1M]` model suffix.
+- [x] Live config files win over stale CC Switch rows; CC Switch hints fill in when configs are empty or point at its local proxy. Claude alias `model: "sonnet"` resolves through `ANTHROPIC_DEFAULT_SONNET_MODEL`.
+- [x] Docs rewritten for accuracy: README, both SKILL.md copies, plugin descriptions, MCP tool descriptions, CLAUDE.md, board fallback catalog. Tests updated (148 total).

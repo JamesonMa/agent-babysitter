@@ -6,7 +6,7 @@ Guidance for Claude Code working in this repository.
 
 Agent Babysitter is a fire-and-forget multi-agent orchestrator. A director agent (Claude Code, Codex, Antigravity, ...) calls MCP tools (`babysitter_*`) to spawn headless workers across 27 coding-agent CLIs, route them to cheap models, and monitor them without blocking.
 
-Terminology: the **director** (also called the **babysitter**) is the agent that directs the subagents; the **kid** (or **children**) are the agents being directed (the spawned workers).
+Terminology: the **director** (the "babysitter" in the plugin name) is the agent that plans the work and directs subagents; **workers** are the spawned headless agents it delegates to.
 
 Architecture:
 
@@ -14,7 +14,7 @@ Architecture:
 - `server/daemon.py` — loopback HTTP daemon owning all sessions; `/rpc` (model path, gates + director scoping) and `/user/<action>` (panel/user path, trusted).
 - `server/manager.py` — async session pool, non-blocking inbox, approvals, director ownership/scoping/defaults, persistence under `state/`.
 - `server/providers.py` — declarative `ProviderSpec` registry for real CLIs + `mock`; command building, stream parsing, session discovery, provider catalog.
-- `server/models.py` — backend detection (env, settings, Codex TOML, CC Switch) and cost-aware routing policy.
+- `server/models.py` — backend detection (env, settings, Codex TOML, CC Switch legacy `config.json` + v4 SQLite `cc-switch.db`) and cost-aware routing policy. `DEFAULT_CATALOG` / `KNOWN_MODELS` must hold real, current vendor model ids.
 - `server/updater.py` — GitHub Releases auto-updater (requires published SHA-256 digest, pinned repo, user-only apply, target-version verification, atomic swap with overlay fallback for Windows locks, preserves `state/` + `.claude/` + `.env*`).
 - `server/paths.py` — shared state-dir resolver: env `BABYSITTER_STATE_DIR` > dev checkout `<repo>/state` > shared `~/.agent-babysitter/state` for installed trees/board.
 - `sidecars/board/` — Antigravity "Background agents" web UI (`index.html`, `app.js`, `styles.css`, `state.mjs`, `main.mjs`).
@@ -50,10 +50,10 @@ python server/updater.py apply --force
 
 ## Core invariants / gotchas
 
-- **Non-blocking by default — NEVER wait**: `babysitter_spawn` returns immediately; the director (babysitter) never waits for the kids (children/workers). `babysitter_wait` is discouraged and must not be called unless the user explicitly demands it; use `babysitter_inbox` instead. Keep skills/descriptions aligned.
+- **Non-blocking by default — NEVER wait**: `babysitter_spawn` returns immediately; the director never waits on workers. `babysitter_wait` is discouraged and must not be called unless the user explicitly demands it; use `babysitter_inbox` instead. Keep skills/descriptions aligned.
 - **Security boundaries (review-hardened)**: model path `/rpc` cannot mutate `extra_allow/deny_patterns`, `custom_providers`, `update_repo/channel/auto_check`, `notify_webhook_url`, `default_models/modes`, `permission_mode`, or `director_defaults` (`update_config(..., trusted=False)` refuses them); `babysitter_update apply` is user-path only; model-path `babysitter_logs external_log_path` is restricted to known session stores; `scope: "all"` cannot decide another director's approval; clients without `BABYSITTER_DIRECTOR` see only unowned sessions. The approval gate remains a workflow/user gate (model-path `babysitter_decide` is still callable after asking the user) — not a sandbox against a prompt-injected director.
 - **Windows shims**: never launch `.cmd`/`.bat` through `cmd.exe` (injection/spaces); `providers._resolve_batch_shim` resolves npm shims to node+script/exe; child shutdown uses tree-kill (`taskkill /T /F`).
-- **Model rules**: DeepSeek backend → `deepseek-flash`; MiniMax backend → `m3.1-flash` (M3.1 Flash, not F3.1); frontier intelligence → director itself, `m4` only via `frontier_delegate`/explicit `model`. Explicit `model` always wins. Each provider exposes `models: {backend, tiers, known, detected_model, frontier}`.
+- **Model rules**: DeepSeek backend → `deepseek-flash`; MiniMax backend → `MiniMax-M3.1-Flash`; frontier work stays with the director, and with `frontier_delegate` uses the backend's *own* frontier model (MiniMax → `MiniMax-M4`, Anthropic → `claude-fable-5-2`, OpenAI → `gpt-6.3-astra`, DeepSeek → `deepseek-v4-pro`, Moonshot → `kimi-k3.1-pro`, Zhipu → `glm-5.4`, Qwen → `qwen4-max`, Google → `gemini-4-carbon`, MiMo → `mimo-v2.6-pro-ultraspeed`, xAI → `grok-4.7`). `model_policy.frontier_model` overrides that; leave it unset. M4 is MiniMax's frontier model — never a global default. Explicit `model` always wins. Keep `DEFAULT_CATALOG`/`KNOWN_MODELS` on real, current vendor ids (audited against vendor docs Dec 18, 2026); only list IDs the vendor actually serves. Each provider exposes `models: {backend, tiers, known, detected_model, frontier}`.
 - **Real CLIs only in `providers.py`**: `chatgpt` is an alias of `codex` (no separate provider); `pi` (`@mariozechner/pi-coding-agent`) and `omp` (`@oh-my-pi/pi-coding-agent`) are separate; Antigravity binary is `agy`; MiniMax is `mcode`; Kimi is `kimi` (`@moonshot-ai/kimi-code`). Don't add GUI-only agents without a real headless CLI as workers. Adapters with less-certain flags stay `experimental=True`.
 - **Director ownership**: sessions carry `director` (from `BABYSITTER_DIRECTOR` env in MCP configs). `status`/`inbox`/`approvals`/`logs`/`send`/`set_mode`/`switch_model`/`stop`/`wait` are scoped to the caller by default; `scope: "all"` widens. `director_defaults` supports per-director `tier`, `cwd`, `default_mode`, `max_concurrent`. Keep installer-written configs setting `BABYSITTER_DIRECTOR`.
 - **Chain-avoidance / review fixes**: `GATED_MODES=("auto",)` gates `set_mode` and `send(mode="auto")`; stopped turns are awaited/cancelled with per-turn tokens; pause transitions set `acknowledged=False`/`finished_at`/webhook; external logs bounded + allowlisted; daemon wait/update timeouts sized per tool and idle-exit only when no active sessions/clients; malformed JSON bodies return structured 400; POSIX state dir 0700 / daemon.json 0600; `_load_json` backs up corrupt files.
@@ -67,6 +67,6 @@ python server/updater.py apply --force
 
 ## Workflow expectations
 
-- Run the three test suites above after backend/provider/board changes; current expected totals: `test_babysitter.py` 37, `test_v2.py` 90, Node 19 (146 total); content-edit docs check only.
+- Run the three test suites above after backend/provider/board changes; current expected totals: `test_babysitter.py` 37, `test_v2.py` 92, Node 19 (148 total); content-edit docs check only.
 - Keep changes focused; do not install external packages or modify the user's agent configs unless asked.
 - Do not commit generated state, local `.claude/` settings, or the unrelated `.ppt` file (gitignored).

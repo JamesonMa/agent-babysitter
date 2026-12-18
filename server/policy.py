@@ -113,7 +113,14 @@ def _is_within_cwd(target_str: str, cwd_path: Path) -> bool:
         resolved_target.relative_to(resolved_cwd)
         return True
     except (ValueError, OSError):
-        return False
+        pass
+    # Windows drive paths cannot be resolved against a POSIX cwd; compare
+    # them as strings (case-insensitive, either slash direction).
+    target = str(target_str).replace("\\", "/").rstrip("/").lower()
+    base = str(cwd_path).replace("\\", "/").rstrip("/").lower()
+    if re.match(r"^[a-z]:/", target) and re.match(r"^[a-z]:/", base):
+        return target == base or target.startswith(base + "/")
+    return False
 
 
 def _compile_custom(patterns: Iterable[str] | None) -> list[tuple[str, re.Pattern[str]]]:
