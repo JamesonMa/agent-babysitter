@@ -32,8 +32,8 @@ Workers run without blocking the director. Check on them later with `babysitter_
 - **Co-directors (Claude Code + Codex side by side)** — sessions are owned by the director that spawned them; `status`/`inbox`/`approvals`/`logs`/`send`/`stop`/`wait` are scoped to the caller, with `scope: "all"` for a cross-director view. Per-director defaults: `tier`, `cwd`, `default_mode`, `max_concurrent`.
 - **Cost-aware model routing** — detects the real backend behind each agent (CC Switch, proxies, env vars, config files) and enforces:
   1. **DeepSeek → `deepseek-flash`**
-  2. **MiniMax → `m3.1-flash`** (cheapest Flash tier; never Frontier by default)
-  3. **Frontier intelligence → the director does it itself**, or **`m4`** when delegated via `frontier_delegate`
+  2. **MiniMax → `M3.1-flash`** (cheapest Flash tier; never Frontier by default)
+  3. **Frontier intelligence → the director does it itself**, or **`M4`** when delegated via `frontier_delegate`
   4. Mechanical/verifiable work defaults to `cheap`; frontier tasks are refused for workers unless explicitly delegated or given an explicit model.
 - **GitHub auto-updater** — `babysitter_update` (`check` / `apply` / `status`), `server/updater.py` CLI, and the board's Install-update banner. **Requires a published SHA-256 digest**; atomic swap preserving `state/`, `.git/`, `node_modules/`, `.claude/`, `.env*`; rollback on failure; restarts the daemon on next use.
 - **Live Background Agents board** — self-contained light/dark palettes (`--ab-*` tokens, immune to host CSS-variable collisions), AA contrast, provider colors, director badges, audit logs (approvals/mode changes), theme/density toggles, update banner, keyboard navigation, ARIA tablist.
@@ -150,7 +150,7 @@ The daemon resolves each provider's real backend from env vars (`ANTHROPIC_BASE_
 | Backend | cheap / standard worker | frontier |
 | --- | --- | --- |
 | deepseek | `deepseek-flash` | director itself (or `m4` if delegated) |
-| minimax | `m3.1-flash` | director itself (or `m4` if delegated) |
+| minimax | `M3.1-flash` | director itself (or `m4` if delegated) |
 | anthropic | `haiku` / `sonnet` | director itself (or `m4` if delegated; explicit `opus` works) |
 | openai | `gpt-5-mini` / `gpt-5` | director itself (or `m4` if delegated; explicit `o3` works) |
 | moonshot | `kimi-flash` / `kimi-k2` | director itself (or `m4` if delegated; explicit `kimi-k2-thinking` works) |
