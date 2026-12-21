@@ -345,7 +345,7 @@ def _looks_like_model_id(value: Any) -> bool:
     if lower.startswith("managed:") or lower in {
         "kimi", "kimi-code", "deepseek", "openai", "anthropic", "gemini", "google",
         "minimax", "moonshot", "zhipu", "qwen", "xai", "openrouter", "grok", "claude",
-        "codex", "hermes", "openclaw", "opencode", "nwafu-ai", "zai",
+        "codex", "hermes", "openclaw", "opencode", "zai",
     }:
         return False
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", text):
@@ -998,7 +998,10 @@ def detect_for_provider(
     if cc_hints and (cc_used or not config_hints):
         added = 0
         for hint in cc_hints:
-            if "/" in hint and hint.split("/", 1)[0].lower() in {"kimi-code", "nwafu-ai"}:
+            # CC Switch namespaced keys (group/model) duplicate the plain
+            # model value already extracted; skip them without hardcoding
+            # any particular gateway or provider name.
+            if "/" in hint and hint.rsplit("/", 1)[-1] in configured_models:
                 continue
             if _looks_like_model_id(hint):
                 add_configured(hint)

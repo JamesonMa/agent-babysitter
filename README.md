@@ -3,14 +3,63 @@
 [![Release](https://img.shields.io/github/v/release/JamesonMa/agent-babysitter?label=release)](https://github.com/JamesonMa/agent-babysitter/releases/latest)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Version](https://img.shields.io/badge/version-2.0.2-blue.svg)](VERSION)
+[![Python](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/)
+[![Node](https://img.shields.io/badge/node-20%2B-339933.svg)](https://nodejs.org/)
 
-Fire-and-forget multi-agent orchestration for coding-agent CLIs.
+**Your main coding agent plans the work. Cheap background agents do the grunt work.**
 
-A **director** agent (Claude Code, Codex, Antigravity, …) spawns headless **workers** across 27 real coding-agent CLIs, routes each task to the model tier that fits it, and collects results later from a non-blocking inbox or a live **Background Agents** board. The director stays the frontier brain; workers are the cheap hands.
+Agent Babysitter is a **fire-and-forget multi-agent orchestrator** for coding-agent CLIs. A **director** — Claude Code, Codex, Antigravity, or any MCP-capable agent — spawns headless **workers** across 27 real coding-agent CLIs, sends each task to a cheap model tier, and keeps working. Results arrive later through a non-blocking inbox or the live **Background Agents** board.
+
+The director stays the frontier brain. Workers are the cheap hands.
+
+[Quick start](#quick-start) · [How it works](#how-it-works) · [Supported agents](#supported-agents) · [Model routing](#model-routing) · [Releases](https://github.com/JamesonMa/agent-babysitter/releases) · [Report an issue](https://github.com/JamesonMa/agent-babysitter/issues)
+
+---
+
+## Why Agent Babysitter?
+
+- **Stop waiting on background agents.** `babysitter_spawn` returns immediately with a session ID. The director never blocks; `babysitter_inbox` tells it what finished, failed, or needs approval.
+- **Use the CLIs you already have.** Claude Code, Codex, OpenCode, Kimi, MiniMax, Gemini, Qwen, Copilot, Cursor, Antigravity, Aider, Goose, and more — each with its real headless flags and stream parser.
+- **Spend frontier tokens only where they matter.** Mechanical work goes to cheap models (DeepSeek → `deepseek-flash`, MiniMax → `MiniMax-M3.1-Flash`); hard reasoning stays with the director.
+- **Works with your existing provider redirects.** If your Claude Code, OpenCode, OpenClaw, Hermes, Grok, or other agent is already pointed at DeepSeek, MiniMax, a gateway, or CC Switch, Agent Babysitter reads that agent's own config, detects the real backend/model, and routes accordingly.
+- **Zero package dependencies.** Server, MCP proxy, daemon, installer, and updater are pure Python stdlib. No `pip install`, no `npm install`; the installer only writes config and skill files.
+- **Co-directors, isolated.** Run Claude Code and Codex side by side against one daemon; each director only sees and controls its own workers unless it asks for `scope: "all"`.
+- **One-click updates from GitHub Releases** with SHA-256 verification, atomic swap, and `state/` preservation.
+
+### Good fits
+
+- Parallel mechanical refactors, renames, codemods, and formatting across many files
+- Fanning out test failures or review comments to cheap workers
+- Long test/build/log-triage jobs you don't want to babysit
+- Multiple coding agents sharing one task board and approval queue
+
+---
+
+## How it works
+
+```mermaid
+flowchart LR
+    D["Director<br/>Claude Code · Codex · Antigravity · ..."] -->|"MCP tools (babysitter_*)<br/>spawn returns immediately"| P["agent-babysitter<br/>MCP proxy + loopback daemon"]
+    P -->|"headless run"| W["Workers<br/>27 CLIs + mock"]
+    W -->|"stream events · sessions"| P
+    P -->|"babysitter_inbox<br/>non-blocking"| D
+    B["Background Agents board<br/>approvals · logs · modes"] --- P
+```
+
+1. The **director** calls `babysitter_spawn` (single task or batch) with a provider, prompt, cwd, and optional tier/model.
+2. The **MCP proxy** forwards the call to a local **daemon** that owns the async session pool, approvals, director scoping, and persistence under `state/`.
+3. A **worker CLI** runs headless in its own process tree. Its output is parsed into normalized events.
+4. The director keeps working, then checks `babysitter_inbox` — or the user watches the **Background Agents** board.
+
+Default shared state lives at `~/.agent-babysitter/state`; a development checkout keeps `<repo>/state`.
+
+---
 
 ## Quick start
 
-### Claude Code — native plugin (recommended)
+**Requirements:** Python 3.11+ and Node.js 20+ (Node is only needed for the Antigravity board sidecar). Windows, macOS, and Linux are supported. No third-party Python packages. Worker CLIs are installed and authenticated separately — install only the ones you plan to use.
+
+### Option 1 — Claude Code plugin (recommended)
 
 Inside a Claude Code session, run:
 
@@ -25,32 +74,78 @@ claude plugin marketplace add JamesonMa/agent-babysitter
 claude plugin install agent-babysitter@agent-babysitter
 ```
 
-Restart the session. This loads the `babysitter` skill, the `agent-babysitter` MCP server (16 tools) and the TUI panel, and Claude Code keeps it updated from the marketplace.
+Restart the session. This loads the `babysitter` skill, the `agent-babysitter` MCP server (16 tools), and the Claude Code TUI panel. Claude Code keeps the plugin updated from the marketplace.
 
-### Any agent — cross-agent installer
+### Option 2 — Download from GitHub Releases
 
-1. **Install the director into your agents** (writes config/skill files only — never installs CLI packages):
-   ```bash
-   python scripts/install_agents.py --agent claude --agent codex
-   # or: python scripts/install_agents.py --all   (every supported agent)
-   ```
-2. **Restart your agent session** (Claude Code / Codex) so it loads the `agent-babysitter` MCP server (16 tools) and the skill.
-3. **Ask it to delegate, fire-and-forget:**
-   > "Delegate the mechanical refactors and test runs to cheap workers in the background, report the session IDs, and don't wait."
-4. **Check later** with `babysitter_inbox`, or watch the **Background Agents** board.
+1. Open the [latest release](https://github.com/JamesonMa/agent-babysitter/releases/latest) and download the release archive.
+2. Extract it and run the installer from the extracted folder:
 
-**Requirements:** Python 3.11+ (daemon/MCP/updater) and Node.js 20+ (Antigravity board sidecar + board tests). Windows, macOS and Linux. No third-party Python packages — everything is stdlib; agent CLIs are needed only for the providers you actually use.
+```bash
+# macOS / Linux
+python3 scripts/install_agents.py --agent claude --agent codex
 
-## What you get
+# Windows (PowerShell)
+python scripts\install_agents.py --agent claude --agent codex
+```
 
-- **Fire-and-forget orchestration** — `babysitter_spawn` returns immediately with session IDs. `babysitter_inbox` reports completed / failed / approval-needed work; `babysitter_wait` exists but is opt-in only and never used by default.
-- **27 real CLIs as workers + mock** — declarative `ProviderSpec` registry with aliases (`chatgpt` → `codex`, `oh-my-pi` → `omp`, `antigravity` → `agy`, `kimi-code` → `kimi`, `cursor-cli` → `cursor`, `github-copilot` → `copilot`, …), real headless flags, stream parsers and session discovery.
-- **Cost-aware model routing** — detects the real backend behind each agent (env vars, config files, CC Switch) and picks a real, current model for the task tier. See [Model routing](#model-routing).
-- **Every agent as a director** — one installer writes each agent's MCP + skill config, always carrying `BABYSITTER_DIRECTOR` and a shared `BABYSITTER_STATE_DIR` (`~/.agent-babysitter/state`).
-- **Co-directors (Claude Code + Codex side by side)** — sessions belong to the director that spawned them; `status` / `inbox` / `approvals` / `logs` / `send` / `stop` are director-scoped, with `scope: "all"` for a cross-director view.
-- **Live Background Agents board** — approve, deny, stop, send prompts, switch modes, read live logs, and see the provider/model catalog from a side pane. Self-contained light/dark palettes, keyboard navigation, ARIA tabs.
-- **GitHub auto-updater** — `babysitter_update` (`check` / `apply` / `status`), a CLI entry point, and a board update banner. Requires a published SHA-256 digest, swaps atomically, preserves `state/`.
-- **Non-blocking inbox + optional webhook** (`notify_webhook_url`).
+Or use the wrappers:
+
+```bash
+bash ./scripts/install.sh
+powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
+```
+
+### Option 3 — Clone from GitHub
+
+```bash
+git clone https://github.com/JamesonMa/agent-babysitter.git
+cd agent-babysitter
+python scripts/install_agents.py --all
+```
+
+Replace `--all` with specific agents if you prefer, e.g. `--agent claude --agent codex`.
+
+The installer:
+
+- copies the plugin to `~/.agent-babysitter` (plus legacy trees for Antigravity and Claude Code), using an in-place overlay so running hosts and locked files are not broken;
+- preserves existing `state/` and migrates legacy per-tree state into the shared `~/.agent-babysitter/state`;
+- seeds shared `providers.json` and `python.json`;
+- writes or merges each agent's MCP config (BOM/JSONC-safe, refuses to overwrite malformed configs, validates merged Codex TOML);
+- writes `BABYSITTER_DIRECTOR` and the same `BABYSITTER_STATE_DIR` into every generated config.
+
+### Option 4 — Manual MCP config (any MCP-capable agent)
+
+```json
+{
+  "mcpServers": {
+    "agent-babysitter": {
+      "command": "/absolute/path/to/python",
+      "args": ["/absolute/path/to/agent-babysitter/server/babysitter_mcp.py"],
+      "env": {
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUNBUFFERED": "1",
+        "BABYSITTER_DIRECTOR": "claude",
+        "BABYSITTER_STATE_DIR": "C:/Users/you/.agent-babysitter/state"
+      }
+    }
+  }
+}
+```
+
+### First delegation
+
+Restart your agent session, then ask it to delegate **without waiting**. For example:
+
+> "Delegate the mechanical refactors and test runs to cheap workers in the background, report the session IDs, and don't wait."
+
+> "Spawn three cheap workers to investigate these failing tests in parallel. Check `babysitter_inbox` when done and summarize."
+
+> "Spawn a worker for the rename pass using the DeepSeek model my Claude Code settings already use, and keep going on the API design yourself."
+
+Check progress later with `babysitter_inbox` / `babysitter_status`, or open the Background Agents board.
+
+---
 
 ## Task tiers
 
@@ -62,29 +157,50 @@ Give each worker a `tier` so the router knows how much brain power the job deser
 | `standard` | Clear implementation with some judgment: small features, refactors from a spec, tests for named cases | Standard worker model |
 | `frontier` | Ambiguous design, architecture, hard debugging, trade-offs, final review of risky changes | **The director** by default; the backend's own frontier model if `frontier_delegate` is enabled |
 
+---
+
 ## Model routing
 
-Providers are often redirected behind the scenes (CC Switch, proxies, custom base URLs). The router reads the **effective** configuration and resolves what backend an agent is really using:
+Providers are often redirected behind the scenes (CC Switch, proxies, custom base URLs). Agent Babysitter reads the **effective** configuration and resolves what backend each agent is really using:
 
-- environment variables: `ANTHROPIC_BASE_URL`, `ANTHROPIC_MODEL`, `ANTHROPIC_DEFAULT_*_MODEL`, `OPENAI_BASE_URL`, `OPENAI_MODEL`, `<PROVIDER>_BASE_URL`, `<PROVIDER>_MODEL`, …
-- **Every agent's live config file** — not just Claude and Codex. Each file is parsed as JSON, JSONC (comments allowed), TOML, or YAML, and yields the effective model, backend fingerprints (provider/base URL/model), and the agent's configured model list:
+- **Environment variables:** `ANTHROPIC_BASE_URL`, `ANTHROPIC_MODEL`, `ANTHROPIC_DEFAULT_*_MODEL`, `OPENAI_BASE_URL`, `OPENAI_MODEL`, `<PROVIDER>_BASE_URL`, `<PROVIDER>_MODEL`, …
+- **Every agent's live config file** — parsed as JSON, JSONC (comments allowed), TOML, or YAML:
   - `~/.claude/settings.json` (`env`, `modelSettings`) and `~/.codex/config.toml` (`model`, profiles, `model_providers`)
-  - `~/.config/opencode/opencode.json`, `~/.openclaw/openclaw.json`, `~/.hermes/config.yaml`, `~/.grok/config.toml`, `~/.codebuddy/settings.json`, `~/.gemini/settings.json`, `~/.copilot/config.json`, `~/.continue/config.yaml`, `~/.config/mimocode/mimocode.jsonc`, plus `~/.<provider>/config.*` / `settings.*` and `~/.config/<provider>/...` for the remaining providers
-- **CC Switch** — legacy `~/.cc-switch/config.json` **and** CC Switch v4's `~/.cc-switch/cc-switch.db` (SQLite) + `settings.json`. CC Switch fills in only when the live config files say nothing or point at the local proxy; its env-var names (e.g. `GOOGLE_GEMINI_BASE_URL`) are never mistaken for model ids.
+  - `~/.config/opencode/opencode.json`, `~/.openclaw/openclaw.json`, `~/.hermes/config.yaml`, `~/.grok/config.toml`, `~/.codebuddy/settings.json`, `~/.gemini/settings.json`, `~/.copilot/config.json`, `~/.continue/config.yaml`, `~/.config/mimocode/mimocode.jsonc`
+  - plus `~/.<provider>/config.*`, `~/.<provider>/settings.*`, and `~/.config/<provider>/...` for the remaining providers
+- **CC Switch** — legacy `~/.cc-switch/config.json` **and** CC Switch v4's `~/.cc-switch/cc-switch.db` (SQLite) + `settings.json`. CC Switch fills in only when the live config files say nothing or point at its local proxy.
 
-Example: a machine whose `~/.claude/settings.json` points `ANTHROPIC_BASE_URL` at `https://api.deepseek.com/anthropic` with `ANTHROPIC_MODEL=deepseek-flash[1M]` is detected as **backend `deepseek`, model `deepseek-flash`** — and the same reading applies to OpenCode (`deepseek/deepseek-v4-pro` from `opencode.json`), OpenClaw (`deepseek/deepseek-flash`), Hermes (`deepseek-v4-pro` from `config.yaml`), Grok (gateway-mapped `claude-opus-5-5`), CodeBuddy (`gpt-6.1-sol`), and Gemini (via CC Switch when `settings.json` has no model).
+For example, if `~/.claude/settings.json` points `ANTHROPIC_BASE_URL` at `https://api.deepseek.com/anthropic` with `ANTHROPIC_MODEL=deepseek-flash[1M]`, detection reports **backend `deepseek`, model `deepseek-flash`**. The same reading applies to OpenCode (`deepseek/deepseek-v4-pro` from `opencode.json`), OpenClaw (`deepseek/deepseek-flash`), Hermes (`deepseek-v4-pro` from `config.yaml`), Grok (gateway-mapped `claude-opus-5-5`), CodeBuddy (`gpt-6.1-sol`), and Gemini (via CC Switch when `settings.json` has no model).
 
-Claude Code's extended-context suffix (`deepseek-flash[1M]`) is stripped to the real API model id. Configured models are exposed as `models.configured_models` and merged into `models.known`, together with the agent's native model ids (so Claude Code still lists all Anthropic ids even when redirected to DeepSeek, and Grok keeps xAI ids alongside its gateway model). An explicit `model` is passed through for every provider via its own model flag. When no hints exist, the provider's native backend is assumed (Claude → Anthropic, Codex → OpenAI, Kimi → Moonshot, MiniMax → MiniMax, Gemini → Google, Qwen → Qwen, MiMo → MiMo, Grok → xAI).
+Configured models are exposed as `models.configured_models` and merged into `models.known`, together with the agent's native model ids — so Claude Code still lists every Anthropic id even when redirected to DeepSeek, and Grok keeps xAI ids alongside its gateway model. Claude Code's extended-context suffix (`deepseek-flash[1M]`) is stripped to the real API model id. When no hints exist, the provider's native backend is assumed (Claude → Anthropic, Codex → OpenAI, Kimi → Moonshot, MiniMax → MiniMax, Gemini → Google, Qwen → Qwen, MiMo → MiMo, Grok → xAI).
 
 ### Routing rules
 
-1. **Explicit `model` always wins** — routing rules are bypassed.
+1. **Explicit `model` always wins** — routing rules are bypassed, and the model id is passed through the provider's own model flag.
 2. **DeepSeek backend → `deepseek-flash`** (DeepSeek V4.1 Flash) for cheap and standard workers.
-3. **MiniMax backend → `MiniMax-M3.1-Flash`** for cheap and standard workers. `MiniMax-M4` is MiniMax's **frontier** model — it is only used for frontier work and only on the MiniMax backend.
+3. **MiniMax backend → `MiniMax-M3.1-Flash`** for cheap and standard workers. `MiniMax-M4` is MiniMax's **frontier** model — only used for frontier work and only on the MiniMax backend.
 4. **Frontier work stays with the director by default.** With `model_policy.frontier_delegate: true`, a frontier worker uses its **own backend's** frontier model — never another vendor's. `frontier_model` (optional) overrides that choice for every backend.
 5. **Other backends** use the catalog for their tier. If a backend has no catalog entry (OpenRouter, local, unknown), no `--model` flag is passed and the CLI's own default is used.
 
-### Current catalog (December 2026)
+### Policy example
+
+```json
+{
+  "auto_route": true,
+  "default_tier": "cheap",
+  "frontier_delegate": false,
+  "deepseek_model": "deepseek-flash",
+  "minimax_model": "MiniMax-M3.1-Flash",
+  "catalog": {"anthropic": {"cheap": "claude-haiku-5-5"}}
+}
+```
+
+- `frontier_model` is unset by default: each backend uses its own frontier model from the catalog.
+- `tier: "frontier"` without an explicit model is refused for workers unless `frontier_delegate` is true (the director should do that work itself).
+- Inspect decisions with `babysitter_model` (`action: "detect" | "resolve" | "policy"`); `babysitter_providers` shows detected backends and per-provider model metadata.
+
+<details>
+<summary><strong>Current model catalog (December 2026)</strong></summary>
 
 Every id below is the exact string the vendor's API expects.
 
@@ -102,33 +218,27 @@ Every id below is the exact string the vendor's API expects.
 | `xai` | `grok-4.3` | `grok-4.6` | `grok-4.7` |
 | `openrouter` / `local` / `unknown` | — (CLI default) | — (CLI default) | — |
 
-Known sibling ids (e.g. `claude-opus-5-5`, `claude-mythos-5-2`, `gpt-6.2-astra`, `gpt-6.1-terra`, `MiniMax-M4-Highspeed`, `kimi-k3`, `glm-5.3-flashx`, `qwen3.8-max`, `gemini-4-argon`, `grok-4.5`) are listed per provider by `babysitter_providers`. Note on Claude: Anthropic positions **Fable 5.2** ($8/$40) as the frontier model for the hardest reasoning and **Opus 5.5** ($4/$20) as the recommended default for most coding work; **Mythos 5.2** is the same underlying model with fewer safety layers (check eligibility in your account). To delegate frontier work to Opus 5.5 instead of Fable 5.2, set `catalog.anthropic.frontier` to `claude-opus-5-5`. Model lineups change fast — override anything with `model_policy.catalog`, `deepseek_model`, `minimax_model`, or an explicit `model` on the task.
+Known sibling ids (e.g. `claude-opus-5-5`, `claude-mythos-5-2`, `gpt-6.1-terra`, `MiniMax-M4-Highspeed`, `kimi-k3`, `glm-5.3-flashx`, `qwen3.8-max`, `gemini-4-argon`, `grok-4.5`) are listed per provider by `babysitter_providers`.
 
-### How Claude Code and Codex handle models
+Note on Claude: Anthropic positions **Fable 5.2** ($8/$40) as the frontier model for the hardest reasoning and **Opus 5.5** ($4/$20) as the recommended default for most coding work; **Mythos 5.2** is the same underlying model with fewer safety layers (check eligibility in your account). To delegate frontier work to Opus 5.5 instead of Fable 5.2, set `catalog.anthropic.frontier` to `claude-opus-5-5`.
 
-- **Claude Code** (`claude --model`): accepts the tier aliases `haiku`, `sonnet`, `opus`, `fable`, `mythos` or a full model id — every id is passed through unchanged, so both Anthropic models and redirect targets such as DeepSeek work. Aliases resolve through `ANTHROPIC_DEFAULT_<ALIAS>_MODEL` (in `~/.claude/settings.json` `env` or the shell), and `ANTHROPIC_MODEL` overrides the default for new sessions. Current ids verified from Claude Code 2.1.x: `claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-opus-5-5`, `claude-fable-5-2`, `claude-mythos-5-2` (plus older 4.x/5.0 ids). Their `models` metadata also exposes `aliases` and keeps every native Anthropic id in `known` even when detection reports backend `deepseek` (for example from `~/.claude/settings.json`). Extended-context suffixes like `deepseek-flash[1M]` are stripped to the real API id when detecting. Claude Code's reasoning effort flag is `--effort low|medium|high|xhigh|max` (supported by our adapter).
-- **Codex** (`codex exec -m/--model`): model comes from `-m`, config.toml `model`/profiles, or the built-in catalog. Run `codex debug models` to see the live catalog — Codex 0.171 exposes 14 entries (visible: `gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.1-terra`, `gpt-6.1-sol`, `gpt-6-astra`, `gpt-6-sol`, `gpt-6-luna`, `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna`, `gpt-5.5`; hidden: Daybreak Blue/Red, `codex-auto-review`). Reasoning effort is passed as `-c model_reasoning_effort="<level>"` (our adapter wires `effort` to this). Calling `babysitter_providers({"probe": true})` includes the live Codex catalog under `models.discovered` and derives the tier models from it, so future model updates don't require editing the static catalog. Static defaults are updated too: cheap `gpt-6-luna`, standard `gpt-6.2-sol`, frontier `gpt-6.2-astra`.
+Model lineups change fast — override anything with `model_policy.catalog`, `deepseek_model`, `minimax_model`, or an explicit `model` on the task.
 
-### Policy example
+</details>
 
-```json
-{
-  "auto_route": true,
-  "default_tier": "cheap",
-  "frontier_delegate": false,
-  "deepseek_model": "deepseek-flash",
-  "minimax_model": "MiniMax-M3.1-Flash",
-  "catalog": {"anthropic": {"cheap": "claude-haiku-5-5"}}
-}
-```
+<details>
+<summary><strong>How Claude Code and Codex handle models</strong></summary>
 
-- `frontier_model` is unset by default: each backend uses its own frontier model from the table above. Set it only if you deliberately want one model for frontier work on every backend.
-- `tier: "frontier"` without an explicit model is refused for workers unless `frontier_delegate` is true (the director should do that work itself).
-- Inspect decisions with `babysitter_model` (`action: "detect" | "resolve" | "policy"`); `babysitter_providers` shows detected backends and per-provider model tiers.
+- **Claude Code** (`claude --model`): accepts the tier aliases `haiku`, `sonnet`, `opus`, `fable`, `mythos` or a full model id — every id is passed through unchanged, so both Anthropic models and redirect targets such as DeepSeek work. Aliases resolve through `ANTHROPIC_DEFAULT_<ALIAS>_MODEL` (in `~/.claude/settings.json` `env` or the shell), and `ANTHROPIC_MODEL` overrides the default for new sessions. Current ids verified from Claude Code 2.1.x: `claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-opus-5-5`, `claude-fable-5-2`, `claude-mythos-5-2` (plus older 4.x/5.0 ids). Their `models` metadata also exposes `aliases` and keeps every native Anthropic id in `known` even when detection reports backend `deepseek`. Claude Code's reasoning effort flag is `--effort low|medium|high|xhigh|max` (supported by our adapter).
+- **Codex** (`codex exec -m/--model`): model comes from `-m`, `config.toml` `model`/profiles, or the built-in catalog. Run `codex debug models` to see the live catalog — Codex 0.171 exposes 14 entries (visible: `gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.1-terra`, `gpt-6.1-sol`, `gpt-6-astra`, `gpt-6-sol`, `gpt-6-luna`, `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna`, `gpt-5.5`; hidden: Daybreak Blue/Red, `codex-auto-review`). Reasoning effort is passed as `-c model_reasoning_effort="<level>"`. Calling `babysitter_providers({"probe": true})` includes the live Codex catalog under `models.discovered` and derives tier models from it, so future model updates don't require editing the static catalog. Static defaults: cheap `gpt-6-luna`, standard `gpt-6.2-sol`, frontier `gpt-6.2-astra`.
 
-## Supported providers (27 real CLIs + mock)
+</details>
 
-Every provider in `server/providers.py` is matched against a real npm/PyPI package or documented installer and its headless entry point. Each carries a `models` block: `{backend, tiers: {cheap, standard, frontier}, known: [...], detected_model, frontier: {owner, delegate_model}}`.
+---
+
+## Supported agents
+
+**27 real CLIs + a built-in `mock` provider.** Each is matched against a real npm/PyPI package or documented installer and its headless entry point. You only need to install and authenticate the CLIs you actually want to use as workers; `babysitter_providers` reports what is installed.
 
 | Provider | CLI binary | Package / install | Headless entry |
 | --- | --- | --- | --- |
@@ -160,90 +270,16 @@ Every provider in `server/providers.py` is matched against a real npm/PyPI packa
 | `grok` | `grok` | `@xai-official/grok` | `grok -p … --output-format streaming-json` |
 | `mimo` | `mimo` | `@mimo-ai/cli` / installer | `mimo run …` |
 
+Each provider carries a `models` block: `{backend, tiers: {cheap, standard, frontier}, known: [...], detected_model, configured_models, frontier: {owner, delegate_model}}` (plus `discovered` for Codex's live catalog and `aliases` for Claude Code).
+
 - **Experimental adapters** (flags less certain across releases): `cursor`, `agy`, `qoder`, `codebuddy`, `kilo`, `goose`, `amp`, `droid`, `grok`, `mimo`. Override anything with `custom_providers` or `BABYSITTER_CLI_<PROVIDER>`.
 - **Not workers:** GUI-only agents with no real headless coding CLI (Windsurf, Zed) are omitted from the worker registry; they may still host the MCP server as directors.
 - **Aliases:** `claude-code`, `openai-codex`, `chatgpt`, `chat-gpt`, `open-code`, `kimi-code`, `kimi-cli`, `minimax-code`, `mcode`, `oh-my-pi`, `ohmy-pi`, `pi-code`, `hermes-agent`, `open-claw`, `github-copilot`, `cursor-cli`, `cursor-agent`, `antigravity`, `anti-gravity`, `gemini-cli`, `qwen-code`, `qoder-cli`, `codebuddy-code`, `tencent-codebuddy`, `kilocode`, `kilo-code`, `factory`, `continue-cli`, `mimo-code`, …
 - **Naming notes:** ChatGPT is not a separate CLI — the `chatgpt` alias resolves to OpenAI Codex (`@openai/codex`). Oh My Pi (`omp`) and Pi (`pi`) are separate projects. Antigravity's CLI is `agy`; MiniMax's CLI is `mcode`.
 
-## Install
+---
 
-### One-command installer
-
-```bash
-# macOS / Linux
-bash ./scripts/install.sh
-
-# Windows (PowerShell) — or use the cross-platform Python entry if script policy blocks .ps1
-python scripts\install_agents.py
-powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
-```
-
-With no flags the installer auto-detects installed agents (falls back to Antigravity if none). Explicit choices:
-
-```bash
-python scripts/install_agents.py --agent claude --agent codex
-python scripts/install_agents.py --all
-python scripts/install_agents.py --claude        # legacy: Antigravity + Claude Code
-python scripts/install_agents.py --list
-python scripts/install_agents.py --doctor --all  # verify configs + MCP handshake
-python scripts/install_agents.py --dry-run --all
-```
-
-The installer:
-
-- copies the plugin to `~/.agent-babysitter` (plus legacy trees for Antigravity and Claude Code), using in-place overlay so running hosts/locked files are not broken;
-- preserves existing `state/` and migrates legacy per-tree state into the shared `~/.agent-babysitter/state` (never copying daemon runtime files);
-- seeds shared `providers.json` and `python.json`;
-- writes/merges each agent's MCP config (BOM/JSONC-safe, refuses to overwrite malformed configs, validates merged Codex TOML);
-- writes `BABYSITTER_DIRECTOR` + `BABYSITTER_STATE_DIR` into every generated config.
-
-### Per-agent install targets
-
-| Agent | Install argument | MCP config written | Skill |
-| --- | --- | --- | --- |
-| Antigravity | `antigravity` | `~/.gemini/config/plugins/agent-babysitter/mcp_config.json` | bundled plugin |
-| Claude Code | `claude` | `~/.claude/skills/agent-babysitter/.mcp.json` | bundled `SKILL.md` |
-| OpenAI Codex | `codex` (alias `chatgpt`) | `~/.codex/config.toml` (`[mcp_servers.agent-babysitter]`) | `~/.codex/skills/agent-babysitter/SKILL.md` |
-| OpenCode | `opencode` | `~/.config/opencode/opencode.json` (`mcp`) | — |
-| Kimi Code | `kimi` | `~/.kimi/mcp.json` | `~/.kimi/skills/agent-babysitter/SKILL.md` |
-| MiniMax Code | `minimax` | `~/.minimax/mcp.json` | `~/.minimax/skills/...` |
-| Pi | `pi` | `~/.pi/mcp.json` | `~/.pi/skills/...` |
-| Oh My Pi | `omp` | `~/.omp/mcp.json` | `~/.omp/agent/skills/...` |
-| Hermes | `hermes` | `~/.hermes/mcp.json` | `~/.hermes/skills/...` |
-| OpenClaw | `openclaw` | `~/.openclaw/mcp.json` | `~/.openclaw/skills/...` |
-| GitHub Copilot CLI | `copilot` | `~/.copilot/mcp-config.json` | `~/.copilot/skills/...` |
-| Cursor CLI | `cursor` | `~/.cursor/mcp.json` | `~/.cursor/skills/...` |
-| Gemini CLI | `gemini` | `~/.gemini/settings.json` | — |
-| Qwen Code | `qwen` | `~/.qwen/settings.json` | `~/.qwen/skills/...` |
-| Qoder CLI | `qoder` | `~/.qoder/mcp.json` | `~/.qoder/skills/...` |
-| CodeBuddy Code | `codebuddy` | `~/.codebuddy/mcp.json` | `~/.codebuddy/skills/...` |
-| Kilo Code CLI | `kilo` | `~/.kilo/mcp.json` | `~/.kilo/skills/...` |
-| Grok CLI | `grok` | `~/.grok/mcp.json` | `~/.grok/skills/...` |
-| MiMo Code | `mimo` | `~/.config/mimocode/mcp.json` | `~/.config/mimocode/skills/...` |
-| Crush / Amp / Droid / Cline / Continue / OpenHands | same names | JSON `mcpServers` under agent config dir | where supported |
-| Aider / Goose | `aider` / `goose` | manual MCP (skill + hint) | `~/.aider/skills/...`, `~/.config/goose/skills/...` |
-| Zed | `zed` | `~/.config/zed/settings.json` (`context_servers`, env included) | — |
-
-### Manual MCP config (any MCP-capable agent)
-
-```json
-{
-  "mcpServers": {
-    "agent-babysitter": {
-      "command": "/absolute/path/to/python",
-      "args": ["/absolute/path/to/agent-babysitter/server/babysitter_mcp.py"],
-      "env": {
-        "PYTHONIOENCODING": "utf-8",
-        "PYTHONUNBUFFERED": "1",
-        "BABYSITTER_DIRECTOR": "claude",
-        "BABYSITTER_STATE_DIR": "C:/Users/you/.agent-babysitter/state"
-      }
-    }
-  }
-}
-```
-
-## Running Claude Code and Codex as co-directors
+## Co-directors: Claude Code + Codex side by side
 
 ```bash
 python scripts/install_agents.py --agent claude --agent codex
@@ -274,6 +310,8 @@ Both talk to the same daemon, but their workers are isolated:
 
 `cwd`/`default_cwd` and `tier`/`default_tier` apply when a spawn task omits them; `max_concurrent` is an independent per-director slot cap on top of the global pool; `default_mode` can also be set.
 
+---
+
 ## MCP tools (16)
 
 | Tool | Purpose |
@@ -291,38 +329,37 @@ Both talk to the same daemon, but their workers are isolated:
 | `babysitter_approvals` | List pending or decided risky approvals. |
 | `babysitter_decide` | Approve/deny a pending approval (own director only; cross-director always refused). |
 | `babysitter_config` | Update concurrency, default models/modes, `model_policy`, webhook, custom providers, policy regexes. Security-sensitive fields require the user path. |
-| `babysitter_providers` | Installed agents, CLI paths, versions, capabilities, modes, **models** (tiers/known/detected), install hints. |
+| `babysitter_providers` | Installed agents, CLI paths, versions, capabilities, modes, **models** (tiers/known/detected/configured), install hints. |
 | `babysitter_model` | Explain detection (`detect`), routing (`resolve`), or policy (`policy`). |
 | `babysitter_update` | GitHub updates: `check` / `status` (read-only), `apply` (user-confirmed, SHA-256 verified). |
 
+**Non-blocking by design:** the director is instructed never to call `babysitter_wait` unless the user explicitly demands it — use `babysitter_inbox` instead.
+
+---
+
 ## Background Agents board
 
-`sidecars/board/` — Antigravity sidecar/aux-pane UI:
+`sidecars/board/` — Antigravity sidecar/aux-pane UI for watching and steering workers:
 
-- Self-contained light/dark theme (`--ab-*` token namespace, immune to host CSS variables), AA contrast, per-provider colors, status-tinted cards.
-- Director badge (`by claude` / `by codex`), model/backend/tier tooltip, active/queued counts, approval cards, update banner, theme/density toggles.
-- Audit logs include approval pauses/grants/denials and mode changes (`GATE` tag); responsive row layout for narrow aux panes.
-- Keyboard: `j`/`k` select, `a`/`d` approve/deny visible approval only, `/` search, `r` refresh, `1`/`2`/`3` or arrow keys tabs, `Esc` close.
+- **At a glance:** provider/model catalog side pane, director badges (`by claude` / `by codex`), model/backend/tier tooltip, active/queued counts.
+- **Control:** approve, deny, stop, send prompts, switch modes, read live logs, and see an update banner.
+- **Readable anywhere:** self-contained light/dark theme (`--ab-*` token namespace, immune to host CSS variables), AA contrast, per-provider colors, status-tinted cards, theme/density toggles, responsive row layout.
+- **Audit trail:** approval pauses/grants/denials and mode changes are logged (`GATE` tag).
+- **Keyboard:** `j`/`k` select, `a`/`d` approve/deny the visible approval only, `/` search, `r` refresh, `1`/`2`/`3` or arrow keys tabs, `Esc` close.
 
 A Claude Code TUI panel lives in `hooks/register.tsx`.
 
-## Auto-updater
+---
 
-```bash
-python server/updater.py check --channel stable
-python server/updater.py apply --force
-python server/updater.py status
-```
+## Configuration, state, and custom providers
 
-From MCP: `babysitter_update` (`action: "check" | "apply" | "status"`, optional `channel: "stable" | "beta"`, `force`, `version`). `check`/`status` are read-only; `apply` requires the user path (panel or CLI).
+### State directory
 
-- Checks GitHub Releases on `JamesonMa/agent-babysitter` (override only via user config `update_repo`; the model path cannot change the repo) and falls back to git tags when the API is unreachable or has no releases.
-- Downloads the release asset zip, **requires a published `sha256:` digest** (fails closed when missing or unsupported), validates `server/daemon.py` + `VERSION` matching the release/target, then swaps atomically while preserving `state/`, `.git/`, `node_modules/`, `.claude/`, `.env*`; restores the old tree on any failure.
-- Never downgrades silently; `--force` allows reinstall; `version` pins a target (exact release + archive VERSION check).
-- On success the daemon stops cleanly and the next tool call starts the updated code. Check results are cached in `state/update_status.json` and shown as a banner in the board.
-- Release assets/tags: <https://github.com/JamesonMa/agent-babysitter/releases>
+- Installed trees / board: `~/.agent-babysitter/state` (override with `BABYSITTER_STATE_DIR`).
+- Development checkout: `<repo>/state` unless `BABYSITTER_STATE_DIR` is set.
+- Contains `sessions.json`, `approvals.json`, `config.json`, `providers.json`, `update_status.json`, and `logs/`.
 
-## Custom providers (wire any CLI)
+### Custom providers (wire any CLI)
 
 ```json
 {
@@ -343,15 +380,137 @@ From MCP: `babysitter_update` (`action: "check" | "apply" | "status"`, optional 
 
 Custom provider names/aliases cannot collide with built-in providers. Per-provider launch override: `BABYSITTER_CLI_<PROVIDER>` (e.g. `BABYSITTER_CLI_KIMI=/path/to/kimi`; quoted Windows paths are supported). Custom adapters are configured on the user path (panel or `config.json`).
 
-## Security notes
+---
+
+## GitHub releases and auto-updates
+
+```bash
+python server/updater.py check --channel stable
+python server/updater.py apply --force
+python server/updater.py status
+```
+
+From MCP: `babysitter_update` (`action: "check" | "apply" | "status"`, optional `channel: "stable" | "beta"`, `force`, `version`). `check`/`status` are read-only; `apply` requires the user path (panel or CLI).
+
+- Checks GitHub Releases on `JamesonMa/agent-babysitter` (override only via user config `update_repo`; the model path cannot change the repo) and falls back to git tags when the API is unreachable or has no releases.
+- Downloads the release asset zip, **requires a published `sha256:` digest** (fails closed when missing or unsupported), validates `server/daemon.py` + `VERSION` matching the release/target, then swaps atomically while preserving `state/`, `.git/`, `node_modules/`, `.claude/`, `.env*`; restores the old tree on any failure.
+- Never downgrades silently; `--force` allows reinstall; `version` pins a target (exact release + archive VERSION check).
+- On success the daemon stops cleanly and the next tool call starts the updated code. Check results are cached in `state/update_status.json` and shown as a banner in the board.
+- Releases: <https://github.com/JamesonMa/agent-babysitter/releases>
+
+---
+
+## Security model
 
 - **Model path (`/rpc`) is restricted:** `babysitter_config` refuses allow/deny policy lists, `custom_providers`, `update_repo/channel`, webhook, default models/modes, and `director_defaults`; `babysitter_update apply` and repository overrides require the user path (Background Agents panel `/user/*` or CLI).
 - **Approvals are a workflow/user gate:** the director is instructed to ask the user before `babysitter_decide`, but a prompt-injected model is not a hard security boundary against itself. Cross-director decisions are always blocked (even with `scope: "all"`). Review risky work in the panel.
 - **Updater fails closed:** release assets must carry a published `sha256:` digest; the repo is pinned to the configured repository; archives are link/traversal/size-checked.
 - **Windows shims are never run through `cmd.exe`:** `.cmd`/`.bat` npm shims resolve directly to their node script or executable; child processes are killed as a process tree.
 - **Logs boundary:** external log paths must resolve inside known agent session stores and are read as bounded tails.
+- **Secrets stay out of detection hints:** API keys/tokens in agent configs are skipped and never surfaced in provider metadata.
 
-## Repository layout
+---
+
+## Installer reference
+
+With no flags the installer auto-detects installed agents (falls back to Antigravity if none). Explicit choices:
+
+```bash
+python scripts/install_agents.py --agent claude --agent codex
+python scripts/install_agents.py --all
+python scripts/install_agents.py --claude        # legacy: Antigravity + Claude Code
+python scripts/install_agents.py --list
+python scripts/install_agents.py --doctor --all  # verify configs + MCP handshake
+python scripts/install_agents.py --dry-run --all
+```
+
+### Per-agent install targets
+
+| Agent | Install argument | MCP config written | Skill |
+| --- | --- | --- | --- |
+| Antigravity | `antigravity` | `~/.gemini/config/plugins/agent-babysitter/mcp_config.json` | bundled plugin |
+| Claude Code | `claude` | `~/.claude/skills/agent-babysitter/.mcp.json` | bundled `SKILL.md` |
+| OpenAI Codex | `codex` (alias `chatgpt`) | `~/.codex/config.toml` (`[mcp_servers.agent-babysitter]`) | `~/.codex/skills/agent-babysitter/SKILL.md` |
+| OpenCode | `opencode` | `~/.config/opencode/opencode.json` (`mcp`) | — |
+| Kimi Code | `kimi` | `~/.kimi/mcp.json` | `~/.kimi/skills/agent-babysitter/SKILL.md` |
+| MiniMax Code | `minimax` | `~/.minimax/mcp.json` | `~/.minimax/skills/...` |
+| Pi | `pi` | `~/.pi/mcp.json` | `~/.pi/skills/...` |
+| Oh My Pi | `omp` | `~/.omp/mcp.json` | `~/.omp/agent/skills/...` |
+| Hermes | `hermes` | `~/.hermes/mcp.json` | `~/.hermes/skills/...` |
+| OpenClaw | `openclaw` | `~/.openclaw/mcp.json` | `~/.openclaw/skills/...` |
+| GitHub Copilot CLI | `copilot` | `~/.copilot/mcp-config.json` | `~/.copilot/skills/...` |
+| Cursor CLI | `cursor` | `~/.cursor/mcp.json` | `~/.cursor/skills/...` |
+| Gemini CLI | `gemini` | `~/.gemini/settings.json` | — |
+| Qwen Code | `qwen` | `~/.qwen/settings.json` | `~/.qwen/skills/...` |
+| Qoder CLI | `qoder` | `~/.qoder/mcp.json` | `~/.qoder/skills/...` |
+| CodeBuddy Code | `codebuddy` | `~/.codebuddy/mcp.json` | `~/.codebuddy/skills/...` |
+| Kilo Code CLI | `kilo` | `~/.kilo/mcp.json` | `~/.kilo/skills/...` |
+| Grok CLI | `grok` | `~/.grok/mcp.json` | `~/.grok/skills/...` |
+| MiMo Code | `mimo` | `~/.config/mimocode/mcp.json` | `~/.config/mimocode/skills/...` |
+| Crush / Amp / Droid / Cline / Continue / OpenHands | same names | JSON `mcpServers` under agent config dir | where supported |
+| Aider / Goose | `aider` / `goose` | manual MCP (skill + hint) | `~/.aider/skills/...`, `~/.config/goose/skills/...` |
+| Zed | `zed` | `~/.config/zed/settings.json` (`context_servers`, env included) | — |
+
+---
+
+## Troubleshooting & FAQ
+
+<details>
+<summary><strong>Do I need to install all 27 agent CLIs?</strong></summary>
+
+No. Install and authenticate only the workers you plan to use, plus whichever agent(s) you want as directors. `babysitter_providers` shows what is installed and which binaries are missing. The `mock` provider works out of the box for trying the flow without any real worker CLI.
+
+</details>
+
+<details>
+<summary><strong>Why does it say my Claude Code is using DeepSeek?</strong></summary>
+
+Because detection reads your live config: if `~/.claude/settings.json` sets `ANTHROPIC_BASE_URL` to a DeepSeek endpoint and `ANTHROPIC_MODEL` to `deepseek-flash[1M]` (or CC Switch points you there), that is what the CLI will actually call. You can still pass an explicit `model` to override routing, and all native Claude ids remain in `models.known`. Check with `babysitter_model` (`action: "detect"`).
+
+</details>
+
+<details>
+<summary><strong>Does Agent Babysitter store or copy my API keys?</strong></summary>
+
+No. It reads each agent's own config files to learn model/provider/base-URL hints, skips secret-named keys and env tokens, and never writes credentials into its state. Worker CLIs keep using their own existing authentication.
+
+</details>
+
+<details>
+<summary><strong>Where are sessions, approvals, and config stored?</strong></summary>
+
+In `~/.agent-babysitter/state` (or `BABYSITTER_STATE_DIR`): `sessions.json`, `approvals.json`, `config.json`, `providers.json`, `update_status.json`, and `logs/`. A development checkout uses `<repo>/state` instead unless overridden.
+
+</details>
+
+<details>
+<summary><strong>Why didn't my agent wait for the worker to finish?</strong></summary>
+
+That is the point. `babysitter_spawn` is fire-and-forget; the director gets session IDs and continues, then uses `babysitter_inbox` to collect completed, failed, or approval-needed work. `babysitter_wait` exists for explicit user-requested waits only.
+
+</details>
+
+<details>
+<summary><strong>How do updates work?</strong></summary>
+
+Use the Claude Code plugin marketplace, download a newer GitHub release, or run `babysitter_update` / `python server/updater.py check|apply`. Automatic apply requires a release asset with a published SHA-256 digest and runs only on the user path.
+
+</details>
+
+<details>
+<summary><strong>An agent is installed but shows "experimental" — what does that mean?</strong></summary>
+
+Its headless CLI flags are less certain across releases. Check `babysitter_providers` for capabilities and install hints, or override the binary with `BABYSITTER_CLI_<PROVIDER>` / define a `custom_providers` entry.
+
+</details>
+
+---
+
+## Development & contributing
+
+Contributions are welcome — bug reports, provider fixes, docs, and board improvements. Please open an issue or PR on [GitHub](https://github.com/JamesonMa/agent-babysitter).
+
+### Repository layout
 
 ```text
 VERSION                         single version source (2.0.2)
@@ -376,15 +535,35 @@ scripts/
 tests/                          Python + Node test suites
 ```
 
-## Running tests
+### Running tests
 
-148 tests (Python 3.13 / Node 24):
+154 tests (Python 3.13 / Node 24):
 
 ```bash
 python tests/test_babysitter.py     # 37 tests: policy, modes, daemon, MCP e2e
 python tests/test_v2.py             # 98 tests: providers/models, updater security, director scoping, inbox, installer, board assets
 node --test sidecars/board/state.test.mjs sidecars/board/daemon_api.test.mjs sidecars/board/board_v2.test.mjs   # 19 tests
 ```
+
+Useful checks before opening a PR:
+
+```bash
+node --check sidecars/board/app.js
+python -m py_compile server/*.py scripts/install_agents.py tests/*.py
+python scripts/install_agents.py --list
+python scripts/install_agents.py --dry-run --all
+```
+
+See [CLAUDE.md](CLAUDE.md) for architecture invariants, security boundaries, model rules, and installer/board contracts. [TODO.md](TODO.md) tracks completed and planned work.
+
+### Adding a provider or model
+
+- Add the real `ProviderSpec` in `server/providers.py` with its real CLI binary, headless flags, stream parser, and model flag.
+- Add its backend/model ids to `DEFAULT_CATALOG` / `KNOWN_MODELS` in `server/models.py` and a live config path to `PROVIDER_CONFIG_FILES`.
+- If it has a UI color, add the `--ab-p-<provider>` tokens (light/dark), `.provider-badge[data-provider="<name>"]`, and update provider test lists.
+- Run the three test suites and update docs/SKILL.md examples when behavior changes.
+
+---
 
 ## License
 
