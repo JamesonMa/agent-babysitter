@@ -2,7 +2,7 @@
 
 [![Release](https://img.shields.io/github/v/release/JamesonMa/agent-babysitter?label=release)](https://github.com/JamesonMa/agent-babysitter/releases/latest)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-2.0.1-blue.svg)](VERSION)
+[![Version](https://img.shields.io/badge/version-2.0.2-blue.svg)](VERSION)
 
 Fire-and-forget multi-agent orchestration for coding-agent CLIs.
 
@@ -88,7 +88,7 @@ Every id below is the exact string the vendor's API expects.
 | Backend | `cheap` | `standard` | `frontier` (used only when `frontier_delegate: true`) |
 | --- | --- | --- | --- |
 | `anthropic` | `claude-haiku-5-5` | `claude-sonnet-5-5` | `claude-fable-5-2` |
-| `openai` | `gpt-6-luna` | `gpt-6.2-sol` | `gpt-6.3-astra` |
+| `openai` | `gpt-6-luna` | `gpt-6.2-sol` | `gpt-6.2-astra` |
 | `deepseek` | `deepseek-flash` | `deepseek-flash` | `deepseek-v4-pro` |
 | `minimax` | `MiniMax-M3.1-Flash` | `MiniMax-M3.1-Flash` | `MiniMax-M4` |
 | `moonshot` | `kimi-k3.1-pro` | `kimi-k3.1-pro` | `kimi-k3.1-pro` |
@@ -99,7 +99,12 @@ Every id below is the exact string the vendor's API expects.
 | `xai` | `grok-4.3` | `grok-4.6` | `grok-4.7` |
 | `openrouter` / `local` / `unknown` | — (CLI default) | — (CLI default) | — |
 
-Known sibling ids (e.g. `claude-opus-5-5`, `gpt-6.2-astra`, `gpt-6.1-terra`, `MiniMax-M4-Highspeed`, `kimi-k3`, `glm-5.3-flashx`, `qwen3.8-max`, `gemini-4-argon`, `grok-4.5`) are listed per provider by `babysitter_providers`. Note on Claude: Anthropic positions **Fable 5.2** ($8/$40) as the frontier model for the hardest reasoning and **Opus 5.5** ($4/$20) as the recommended default for most coding work; to delegate frontier work to Opus 5.5 instead of Fable 5.2, set `catalog.anthropic.frontier` to `claude-opus-5-5`. Model lineups change fast — override anything with `model_policy.catalog`, `deepseek_model`, `minimax_model`, or an explicit `model` on the task.
+Known sibling ids (e.g. `claude-opus-5-5`, `claude-mythos-5-2`, `gpt-6.2-astra`, `gpt-6.1-terra`, `MiniMax-M4-Highspeed`, `kimi-k3`, `glm-5.3-flashx`, `qwen3.8-max`, `gemini-4-argon`, `grok-4.5`) are listed per provider by `babysitter_providers`. Note on Claude: Anthropic positions **Fable 5.2** ($8/$40) as the frontier model for the hardest reasoning and **Opus 5.5** ($4/$20) as the recommended default for most coding work; **Mythos 5.2** is the same underlying model with fewer safety layers (check eligibility in your account). To delegate frontier work to Opus 5.5 instead of Fable 5.2, set `catalog.anthropic.frontier` to `claude-opus-5-5`. Model lineups change fast — override anything with `model_policy.catalog`, `deepseek_model`, `minimax_model`, or an explicit `model` on the task.
+
+### How Claude Code and Codex handle models
+
+- **Claude Code** (`claude --model`): accepts the tier aliases `haiku`, `sonnet`, `opus`, `fable`, `mythos` or a full model id. Aliases resolve through `ANTHROPIC_DEFAULT_<ALIAS>_MODEL` (in `~/.claude/settings.json` `env` or the shell), and `ANTHROPIC_MODEL` overrides the default for new sessions. Current ids verified from Claude Code 2.1.x: `claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-opus-5-5`, `claude-fable-5-2`, `claude-mythos-5-2` (plus older 4.x/5.0 ids). Extended-context suffixes like `deepseek-flash[1M]` are stripped to the real API id when detecting. Claude Code's reasoning effort flag is `--effort low|medium|high|xhigh|max` (supported by our adapter).
+- **Codex** (`codex exec -m/--model`): model comes from `-m`, config.toml `model`/profiles, or the built-in catalog. Run `codex debug models` to see the live catalog — Codex 0.171 exposes 14 entries (visible: `gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.1-terra`, `gpt-6.1-sol`, `gpt-6-astra`, `gpt-6-sol`, `gpt-6-luna`, `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna`, `gpt-5.5`; hidden: Daybreak Blue/Red, `codex-auto-review`). Reasoning effort is passed as `-c model_reasoning_effort="<level>"` (our adapter wires `effort` to this). Calling `babysitter_providers({"probe": true})` includes the live Codex catalog under `models.discovered` and derives the tier models from it, so future model updates don't require editing the static catalog. Static defaults are updated too: cheap `gpt-6-luna`, standard `gpt-6.2-sol`, frontier `gpt-6.2-astra`.
 
 ### Policy example
 
@@ -346,7 +351,7 @@ Custom provider names/aliases cannot collide with built-in providers. Per-provid
 ## Repository layout
 
 ```text
-VERSION                         single version source (2.0.1)
+VERSION                         single version source (2.0.2)
 plugin.json / .claude-plugin/   agent manifests (Antigravity plugin.json; Claude Code plugin.json + marketplace.json)
 SKILL.md / skills/babysitter/   director playbooks (non-blocking, routing, model rules)
 CLAUDE.md                       contributor/agent engineering guide
@@ -374,7 +379,7 @@ tests/                          Python + Node test suites
 
 ```bash
 python tests/test_babysitter.py     # 37 tests: policy, modes, daemon, MCP e2e
-python tests/test_v2.py             # 92 tests: providers/models, updater security, director scoping, inbox, installer, board assets
+python tests/test_v2.py             # 96 tests: providers/models, updater security, director scoping, inbox, installer, board assets
 node --test sidecars/board/state.test.mjs sidecars/board/daemon_api.test.mjs sidecars/board/board_v2.test.mjs   # 19 tests
 ```
 

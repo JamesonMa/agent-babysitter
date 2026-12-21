@@ -312,7 +312,7 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "model_policy": {
                     "type": "object",
-                    "description": "Routing policy overrides: auto_route, default_tier, frontier_delegate, frontier_model (optional delegated-frontier override; defaults to the backend's own frontier model, e.g. MiniMax MiniMax-M4, Anthropic claude-fable-5-2, OpenAI gpt-6.3-astra), deepseek_model, minimax_model, catalog.",
+                    "description": "Routing policy overrides: auto_route, default_tier, frontier_delegate, frontier_model (optional delegated-frontier override; defaults to the backend's own frontier model, e.g. MiniMax MiniMax-M4, Anthropic claude-fable-5-2, OpenAI gpt-6.2-astra), deepseek_model, minimax_model, catalog.",
                 },
                 "notify_webhook_url": {"type": "string"},
                 "custom_providers": {
@@ -339,7 +339,8 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "List every supported coding agent with installed status, CLI path, version, "
             "capabilities, modes, install hint, and detected backend/effective model. "
-            "Pass `provider` for one agent; `probe=true` runs `--version`."
+            "Pass `provider` for one agent; `probe=true` runs `--version` and, for Codex, "
+            "queries the live model catalog (`codex debug models`) under `models.discovered`."
         ),
         "inputSchema": {
             "type": "object",
@@ -357,7 +358,7 @@ TOOLS: list[dict[str, Any]] = [
             "action='resolve' returns the model chosen for a provider+tier (DeepSeek -> "
             "deepseek-flash, MiniMax -> MiniMax-M3.1-Flash; frontier work stays with the director, "
             "or uses the backend's own frontier model when frontier_delegate is enabled — "
-            "MiniMax-M4, claude-fable-5-2, gpt-6.3-astra, deepseek-v4-pro, ...); "
+            "MiniMax-M4, claude-fable-5-2, gpt-6.2-astra, deepseek-v4-pro, ...); "
             "action='policy' shows the active policy."
         ),
         "inputSchema": {

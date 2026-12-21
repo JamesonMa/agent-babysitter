@@ -317,6 +317,21 @@ class ModelRoutingTests(unittest.TestCase):
         finally:
             _cleanup_home(home)
 
+    def test_real_codex_debug_models_catalog_when_installed(self) -> None:
+        try:
+            prefix = providers.resolve_cli_prefix("codex")
+        except FileNotFoundError:
+            self.skipTest("codex CLI not installed")
+        live = models.discover_cli_models("codex", force=True)
+        if not live:
+            self.skipTest("codex debug models returned no catalog")
+        slugs = {m["slug"] for m in live}
+        # Current Codex catalog includes these real slugs.
+        self.assertIn("gpt-6.2-sol", slugs)
+        self.assertIn("gpt-6.2-astra", slugs)
+        self.assertNotIn("gpt-6.3-astra", slugs)
+        self.assertGreaterEqual(len(live), 10)
+
     def test_explicit_model_bypasses_rules(self) -> None:
         env = {"ANTHROPIC_BASE_URL": "https://api.deepseek.com"}
         home = _make_home({})
@@ -340,6 +355,116 @@ class ModelRoutingTests(unittest.TestCase):
             self.assertEqual(decision["rule"], "catalog_anthropic_cheap")
             self.assertEqual(models.resolve_model("codex", tier="standard", env={}, home=home)["model"], "gpt-6.2-sol")
             self.assertEqual(models.resolve_model("gemini", tier="cheap", env={}, home=home)["model"], "gemini-4-hydrogen")
+        finally:
+            _cleanup_home(home)
+
+    def test_claude_aliases_and_current_ids(self) -> None:
+        home = _make_home({})
+        try:
+            for alias, expected in [
+                ("haiku", "claude-haiku-5-5"),
+                ("sonnet", "claude-sonnet-5-5"),
+                ("opus", "claude-opus-5-5"),
+                ("fable", "claude-fable-5-2"),
+                ("mythos", "claude-mythos-5-2"),
+            ]:
+                det = models.detect_for_provider("claude", env={"ANTHROPIC_MODEL": alias}, home=home)
+                self.assertEqual(det["detected_model"], expected, alias)
+            # Anthropic gateway override wins for the alias, and [1M] suffix is stripped.
+            det = models.detect_for_provider(
+                "claude",
+                env={"ANTHROPIC_MODEL": "fable", "ANTHROPIC_DEFAULT_FABLE_MODEL": "deepseek-flash[1M]"},
+                home=home,
+            )
+            self.assertEqual(det["detected_model"], "deepseek-flash")
+            # settings.json model alias resolves through settings env mapping.
+            h2 = _make_home({".claude/settings.json": json.dumps({
+                "model": "opus",
+                "env": {"ANTHROPIC_BASE_URL": "https://api.anthropic.com",
+                        "ANTHROPIC_DEFAULT_OPUS_MODEL": "deepseek-v4-pro[1M]"},
+            })})
+            try:
+                det2 = models.detect_for_provider("claude", env={}, home=h2)
+                self.assertEqual(det2["detected_model"], "deepseek-v4-pro")
+            finally:
+                _cleanup_home(h2)
+            # Known list carries both Fable 5.2 and Mythos 5.2 real ids.
+            known = models.DEFAULT_CATALOG and models.KNOWN_MODELS["anthropic"]
+            self.assertIn("claude-fable-5-2", known)
+            self.assertIn("claude-mythos-5-2", known)
+            self.assertIn("claude-opus-5-5", known)
+        finally:
+            _cleanup_home(home)
+
+    def test_codex_catalog_and_profile_detection(self) -> None:
+        home = _make_home({})
+        try:
+            # Frontier OpenAI model must be the real gpt-6.2-astra from Codex's catalog.
+            dec = models.resolve_model(
+                "codex", tier="frontier", env={}, home=home,
+                policy={"frontier_delegate": True},
+            )
+            self.assertEqual(dec["model"], "gpt-6.2-astra")
+            self.assertNotIn("gpt-6.3-astra", models.KNOWN_MODELS["openai"])
+            for slug in ("gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6-luna", "gpt-6-sol", "gpt-5.5"):
+                self.assertIn(slug, models.KNOWN_MODELS["openai"])
+            # Active profile model is detected from config.toml.
+            h2 = _make_home({".codex/config.toml": (
+                'profile = "work"\n'
+                'model = "gpt-6-luna"\n'
+                'model_provider = "custom"\n\n'
+                '[model_providers.custom]\nbase_url = "https://api.openai.com/v1"\n\n'
+                '[profiles.work]\nmodel = "gpt-6.2-astra"\n'
+            )})
+            try:
+                det = models.detect_for_provider("codex", env={}, home=h2)
+                self.assertEqual(det["backend"], "openai")
+                self.assertEqual(det["detected_model"], "gpt-6.2-astra")
+            finally:
+                _cleanup_home(h2)
+        finally:
+            _cleanup_home(home)
+
+    def test_codex_live_model_discovery_and_effort_wiring(self) -> None:
+        fake_models = [
+            {"slug": "gpt-6.2-sol", "display_name": "GPT-6.2-Sol", "priority": 1, "visibility": "list", "description": "go-to"},
+            {"slug": "gpt-6.2-astra", "display_name": "GPT-6.2-Astra", "priority": 2, "visibility": "list", "description": "capable"},
+            {"slug": "gpt-6-luna", "display_name": "GPT-6-Luna", "priority": 7, "visibility": "list", "description": "fast"},
+            {"slug": "gpt-hidden", "display_name": "Hidden", "priority": 11, "visibility": "hide", "description": "hidden"},
+        ]
+        home = _make_home({})
+        try:
+            with mock.patch("models.discover_cli_models", return_value=fake_models):
+                info = models.models_for_provider("codex", env={}, home=home, discover=True)
+            self.assertEqual(info["tiers"], {
+                "cheap": "gpt-6-luna", "standard": "gpt-6.2-sol", "frontier": "gpt-6.2-astra",
+            })
+            self.assertEqual(info["known"], ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-luna"])
+            self.assertEqual(info["discovered"]["source"], "codex debug models")
+            self.assertEqual(len(info["discovered"]["models"]), 4)
+            self.assertTrue(any(m["visibility"] == "hide" for m in info["discovered"]["models"]))
+            # Explicit catalog override is respected over live tiers.
+            with mock.patch("models.discover_cli_models", return_value=fake_models):
+                info2 = models.models_for_provider(
+                    "codex", env={}, home=home, discover=True,
+                    policy={"catalog": {"openai": {"standard": "my-gpt"}}},
+                )
+            self.assertEqual(info2["tiers"]["standard"], "my-gpt")  # explicit catalog override respected
+
+            # Codex reasoning effort is passed as -c model_reasoning_effort="...".
+            with mock.patch("providers.resolve_cli_prefix", return_value=["codex"]):
+                cmd = providers.build_command("codex", "hi", ".", model="gpt-6.2-sol", effort="high")
+                self.assertIn("-c", cmd.argv)
+                self.assertIn('model_reasoning_effort="high"', cmd.argv)
+                rcmd = providers.build_command(
+                    "codex", "again", ".", effort="medium", external_session_id="sid1",
+                )
+                self.assertIn('model_reasoning_effort="medium"', rcmd.argv)
+                self.assertLess(rcmd.argv.index('model_reasoning_effort="medium"'), rcmd.argv.index("resume"))
+            # provider_info with probe=False does not spawn codex; discover=True uses the mocked catalog.
+            with mock.patch("models.discover_cli_models", return_value=fake_models):
+                pinfo = providers.provider_info("codex", probe=False, discover=True)
+            self.assertEqual(len(pinfo["models"]["discovered"]["models"]), 4)
         finally:
             _cleanup_home(home)
 

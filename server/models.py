@@ -9,9 +9,22 @@ using, then picks the cheapest model that fits the requested task tier:
 3. Frontier intelligence -> handled by the director itself. If delegation is
    explicitly enabled (``frontier_delegate``), the worker uses its own
    backend's frontier model: MiniMax -> ``MiniMax-M4``, Anthropic ->
-   ``claude-fable-5-2``, OpenAI -> ``gpt-6.3-astra``, DeepSeek ->
+   ``claude-fable-5-2``, OpenAI -> ``gpt-6.2-astra``, DeepSeek ->
    ``deepseek-v4-pro``, etc. An explicit ``frontier_model`` policy value
    overrides that choice.
+
+Verified against the installed CLIs (Dec 2026):
+- Claude Code 2.1.x: ``--model`` accepts the tier aliases ``haiku``, ``sonnet``,
+  ``opus``, ``fable``, ``mythos`` or a full model id; aliases resolve through
+  ``ANTHROPIC_DEFAULT_<ALIAS>_MODEL`` (settings.json env or shell). Current ids:
+  ``claude-haiku-5-5``, ``claude-sonnet-5-5``, ``claude-opus-5-5``,
+  ``claude-fable-5-2``, ``claude-mythos-5-2`` (same underlying model as Fable,
+  fewer safety layers). ``ANTHROPIC_MODEL`` overrides the default model.
+- Codex 0.171.x: ``codex debug models`` renders the live model catalog. Visible
+  slugs: gpt-6.2-sol, gpt-6.2-astra, gpt-6.1-terra, gpt-6.1-sol, gpt-6-astra,
+  gpt-6-sol, gpt-6-luna, gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna, gpt-5.5.
+  Models are selected via ``-m/--model``, config.toml ``model`` or profiles, and
+  reasoning effort via ``-c model_reasoning_effort="<level>"``.
 """
 
 from __future__ import annotations
@@ -20,6 +33,8 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
+import time
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -45,7 +60,7 @@ TIERS = ("cheap", "standard", "frontier")
 # exact string the vendor's API expects.
 DEFAULT_CATALOG: dict[str, dict[str, str | None]] = {
     "anthropic": {"cheap": "claude-haiku-5-5", "standard": "claude-sonnet-5-5", "frontier": "claude-fable-5-2"},
-    "openai": {"cheap": "gpt-6-luna", "standard": "gpt-6.2-sol", "frontier": "gpt-6.3-astra"},
+    "openai": {"cheap": "gpt-6-luna", "standard": "gpt-6.2-sol", "frontier": "gpt-6.2-astra"},
     "deepseek": {"cheap": "deepseek-flash", "standard": "deepseek-flash", "frontier": "deepseek-v4-pro"},
     "minimax": {"cheap": "MiniMax-M3.1-Flash", "standard": "MiniMax-M3.1-Flash", "frontier": "MiniMax-M4"},
     "moonshot": {"cheap": "kimi-k3.1-pro", "standard": "kimi-k3.1-pro", "frontier": "kimi-k3.1-pro"},
@@ -64,7 +79,7 @@ DEFAULT_POLICY: dict[str, Any] = {
     "default_tier": "cheap",
     "frontier_delegate": False,
     # None = use the backend's own frontier model (MiniMax -> MiniMax-M4,
-    # Anthropic -> claude-fable-5-2, OpenAI -> gpt-6.3-astra, ...).
+    # Anthropic -> claude-fable-5-2, OpenAI -> gpt-6.2-astra, ...).
     "frontier_model": None,
     "deepseek_model": "deepseek-flash",
     "minimax_model": "MiniMax-M3.1-Flash",
@@ -75,12 +90,16 @@ DEFAULT_POLICY: dict[str, Any] = {
 # served). Exposed on every provider in `babysitter_providers` and the board.
 KNOWN_MODELS: dict[str, tuple[str, ...]] = {
     "anthropic": (
-        "claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5",
-        "claude-opus-5", "claude-sonnet-5", "claude-haiku-4-5",
+        "claude-mythos-5-2", "claude-fable-5-2", "claude-opus-5-5",
+        "claude-sonnet-5-5", "claude-haiku-5-5",
+        "claude-mythos-5-1", "claude-fable-5-1", "claude-mythos-5", "claude-fable-5",
+        "claude-opus-5", "claude-sonnet-5", "claude-opus-4-8", "claude-opus-4-7",
+        "claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5",
     ),
     "openai": (
-        "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol",
-        "gpt-6.1-terra", "gpt-6-luna", "gpt-6-sol", "gpt-6-astra",
+        "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.1-sol",
+        "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol",
+        "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5",
     ),
     "deepseek": ("deepseek-flash", "deepseek-v4-pro"),
     "minimax": ("MiniMax-M4", "MiniMax-M4-Highspeed", "MiniMax-M3.1-Flash", "MiniMax-M3"),
@@ -127,6 +146,15 @@ _NATIVE_BACKEND: dict[str, str] = {
     "copilot": "openai",
     "mimo": "mimo",
     "grok": "xai",
+}
+
+# Claude Code built-in tier aliases (current as of Claude Code 2.1.x).
+CLAUDE_CODE_ALIASES: dict[str, str] = {
+    "haiku": "claude-haiku-5-5",
+    "sonnet": "claude-sonnet-5-5",
+    "opus": "claude-opus-5-5",
+    "fable": "claude-fable-5-2",
+    "mythos": "claude-mythos-5-2",
 }
 
 _MODEL_KEYS = (
@@ -412,9 +440,16 @@ def _env_hints(provider: str, env: Mapping[str, str]) -> list[str]:
             "ANTHROPIC_BASE_URL",
             "ANTHROPIC_MODEL",
             "ANTHROPIC_SMALL_FAST_MODEL",
+            "ANTHROPIC_DEFAULT_MODEL",
             "ANTHROPIC_DEFAULT_HAIKU_MODEL",
             "ANTHROPIC_DEFAULT_SONNET_MODEL",
             "ANTHROPIC_DEFAULT_OPUS_MODEL",
+            "ANTHROPIC_DEFAULT_FABLE_MODEL",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL_NAME",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL_NAME",
+            "ANTHROPIC_DEFAULT_FABLE_MODEL_NAME",
+            "ANTHROPIC_CUSTOM_MODEL_OPTION_NAME",
             "CLAUDE_CODE_MODEL",
         ]
     elif provider in ("codex", "chatgpt"):
@@ -427,6 +462,46 @@ def _env_hints(provider: str, env: Mapping[str, str]) -> list[str]:
         if val:
             hints.append(val)
     return hints
+
+
+def _parse_codex_toml(raw: str) -> tuple[str | None, list[str]]:
+    """Read Codex config.toml (top-level or active profile model/provider)."""
+    try:
+        import tomllib  # type: ignore
+
+        cfg = tomllib.loads(raw)
+    except Exception:
+        return None, []
+    if not isinstance(cfg, dict):
+        return None, []
+    hints: list[str] = []
+    profile_name = cfg.get("profile") or cfg.get("profile_name")
+    profile: dict[str, Any] = {}
+    profiles = cfg.get("profiles")
+    if isinstance(profile_name, str) and isinstance(profiles, dict):
+        candidate = profiles.get(profile_name)
+        if isinstance(candidate, dict):
+            profile = candidate
+    model = profile.get("model") or cfg.get("model")
+    detected_model = str(model) if isinstance(model, str) and model.strip() else None
+    provider_name = profile.get("model_provider") or cfg.get("model_provider")
+    providers_cfg = cfg.get("model_providers")
+    base_url = None
+    if isinstance(provider_name, str) and isinstance(providers_cfg, dict):
+        pcfg = providers_cfg.get(provider_name)
+        if isinstance(pcfg, dict) and isinstance(pcfg.get("base_url"), str):
+            base_url = pcfg["base_url"]
+    if isinstance(cfg.get("base_url"), str):
+        base_url = base_url or cfg["base_url"]
+    for val in (detected_model, str(profile_name or ""), str(provider_name or ""), base_url):
+        if val:
+            hints.append(val)
+    # Keep any top-level model-ish strings that affect backend fingerprinting.
+    for key in ("model_reasoning_effort", "wire_api", "env_key"):
+        val = profile.get(key) or cfg.get(key)
+        if isinstance(val, str) and val:
+            hints.append(val)
+    return detected_model, hints
 
 
 def detect_for_provider(
@@ -475,13 +550,6 @@ def detect_for_provider(
                 config_hints.append(raw[:2000])
             if config_hints or detected_model:
                 sources.append("~/.claude/settings.json")
-        # Claude Code stores aliases ("sonnet") when a gateway is configured;
-        # resolve the alias through ANTHROPIC_DEFAULT_<ALIAS>_MODEL.
-        if isinstance(detected_model, str) and detected_model.strip().lower() in ("haiku", "sonnet", "opus", "fable"):
-            alias_key = f"ANTHROPIC_DEFAULT_{detected_model.strip().upper()}_MODEL"
-            mapped = env_block.get(alias_key) or env.get(alias_key)
-            if isinstance(mapped, str) and mapped.strip():
-                detected_model = mapped.strip()
         cc, cc_source = _cc_switch(provider, home_path)
         if cc:
             cc_hints.extend(cc)
@@ -490,11 +558,17 @@ def detect_for_provider(
         codex_cfg = home_path / ".codex" / "config.toml"
         raw = _read_text(codex_cfg)
         if raw:
-            vals = _extract_toml_values(raw)
-            config_hints.extend(vals.values())
-            detected_model = vals.get("model") or detected_model
-            if vals:
+            parsed_model, parsed_hints = _parse_codex_toml(raw)
+            if parsed_model or parsed_hints:
+                config_hints.extend(parsed_hints)
+                detected_model = parsed_model or detected_model
                 sources.append("~/.codex/config.toml")
+            else:
+                vals = _extract_toml_values(raw)
+                config_hints.extend(vals.values())
+                detected_model = vals.get("model") or detected_model
+                if vals:
+                    sources.append("~/.codex/config.toml")
         cc, cc_source = _cc_switch(provider, home_path)
         if cc:
             cc_hints.extend(cc)
@@ -536,7 +610,7 @@ def detect_for_provider(
     # Env var model wins as the detected model when set (provider's own keys only).
     prefix = provider.upper().replace("-", "_")
     if provider in ("claude", "claude-code"):
-        model_env_keys = ("ANTHROPIC_MODEL", "CLAUDE_CODE_MODEL")
+        model_env_keys = ("ANTHROPIC_MODEL", "CLAUDE_CODE_MODEL", "ANTHROPIC_DEFAULT_MODEL")
     elif provider in ("codex", "chatgpt"):
         model_env_keys = ("OPENAI_MODEL", "CODEX_MODEL")
     else:
@@ -545,6 +619,19 @@ def detect_for_provider(
         if env.get(key):
             detected_model = env[key]
             break
+
+    # Claude Code model aliases: haiku/sonnet/opus/fable/mythos resolve through
+    # ANTHROPIC_DEFAULT_<ALIAS>_MODEL (settings.json env or shell env), then the
+    # built-in current mapping.
+    if provider in ("claude", "claude-code") and isinstance(detected_model, str):
+        alias = detected_model.strip().lower()
+        if alias in CLAUDE_CODE_ALIASES:
+            alias_key = f"ANTHROPIC_DEFAULT_{alias.upper()}_MODEL"
+            mapped = env.get(alias_key) or (env_block.get(alias_key) if isinstance(env_block, dict) else None)
+            if isinstance(mapped, str) and mapped.strip():
+                detected_model = mapped.strip()
+            else:
+                detected_model = CLAUDE_CODE_ALIASES[alias]
 
     # The live config files are the source of truth for what the CLI will read.
     # CC Switch hints fill in when the files say nothing — or when the files
@@ -816,11 +903,96 @@ def models_for_backend(
     }
 
 
+_CLI_MODEL_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+_CLI_MODEL_TTL_SECONDS = 300.0
+
+
+def discover_cli_models(
+    provider: str = "codex",
+    force: bool = False,
+    timeout: float = 8.0,
+) -> list[dict[str, Any]]:
+    """Ask a CLI for its live model catalog (currently Codex: ``debug models``).
+
+    Read-only local command, cached for 5 minutes. Never raises; returns [] when
+    the CLI is missing, disabled, or returns unexpected output.
+    """
+    canonical = (provider or "").strip().lower()
+    if canonical == "chatgpt":
+        canonical = "codex"
+    if canonical != "codex":
+        return []
+    if os.environ.get("BABYSITTER_DISABLE_MODEL_DISCOVERY", "").strip().lower() in ("1", "true", "yes"):
+        return []
+    try:
+        import providers as _providers  # local import avoids a cycle
+
+        prefix = _providers.resolve_cli_prefix(canonical)
+    except Exception:
+        return []
+    key = "\0".join(prefix)
+    now = time.time()
+    cached = _CLI_MODEL_CACHE.get(key)
+    if cached and not force and now - cached[0] < _CLI_MODEL_TTL_SECONDS:
+        return cached[1]
+    try:
+        import providers as _providers  # local import avoids a cycle
+
+        proc = subprocess.run(
+            [*prefix, "debug", "models"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+            **(_providers.headless_spawn_kwargs() if hasattr(_providers, "headless_spawn_kwargs") else {}),
+        )
+    except Exception:
+        _CLI_MODEL_CACHE[key] = (now, [])
+        return []
+    raw = (proc.stdout or "").strip()
+    if proc.returncode != 0 or not raw:
+        _CLI_MODEL_CACHE[key] = (now, [])
+        return []
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        _CLI_MODEL_CACHE[key] = (now, [])
+        return []
+    rows = parsed.get("models") if isinstance(parsed, dict) else parsed
+    models: list[dict[str, Any]] = []
+    if isinstance(rows, list):
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("slug"), str):
+                continue
+            levels = row.get("supported_reasoning_levels")
+            efforts = [
+                lv.get("effort") for lv in levels
+                if isinstance(lv, dict) and isinstance(lv.get("effort"), str)
+            ] if isinstance(levels, list) else []
+            models.append(
+                {
+                    "slug": row["slug"],
+                    "display_name": row.get("display_name") or row["slug"],
+                    "description": row.get("description") or "",
+                    "priority": row.get("priority"),
+                    "visibility": row.get("visibility") or "list",
+                    "default_reasoning_level": row.get("default_reasoning_level"),
+                    "supported_reasoning_levels": efforts,
+                }
+            )
+    _CLI_MODEL_CACHE[key] = (now, models)
+    return models
+
+
 def models_for_provider(
     provider: str,
     policy: Mapping[str, Any] | None = None,
     env: Mapping[str, str] | None = None,
     home: Path | str | None = None,
+    discover: bool = False,
+    force_discover: bool = False,
 ) -> dict[str, Any]:
     """Models metadata for a provider: tier choices, known list, detected model."""
     detection = detect_for_provider(provider, env=env, home=home)
@@ -828,6 +1000,61 @@ def models_for_provider(
         detection["backend"], policy=policy, detected_model=detection["detected_model"]
     )
     info["source"] = detection["source"]
+    canonical = (provider or "").strip().lower()
+    if discover and canonical in ("codex", "chatgpt") and detection["backend"] == "openai":
+        live = discover_cli_models("codex", force=force_discover)
+        if live:
+            visible = sorted(
+                [
+                    m for m in live
+                    if m.get("slug") and m.get("visibility", "list") == "list"
+                ],
+                key=lambda m: (
+                    m.get("priority") if isinstance(m.get("priority"), int) else 9999,
+                    str(m.get("slug")),
+                ),
+            )
+            if visible:
+                slugs = [str(m["slug"]) for m in visible]
+                info["known"] = slugs
+                explicit = None
+                if isinstance(policy, Mapping):
+                    cat = policy.get("catalog")
+                    if isinstance(cat, Mapping):
+                        explicit = cat.get("openai")
+                if not isinstance(explicit, Mapping):
+                    cheap = info["tiers"].get("cheap")
+                    if not cheap or cheap not in slugs:
+                        cheap = next((s for s in slugs if "luna" in s.lower()), info["tiers"].get("cheap"))
+                    standard = info["tiers"].get("standard")
+                    if not standard or standard not in slugs:
+                        standard = slugs[0] if slugs else None
+                    frontier = info["tiers"].get("frontier")
+                    if not frontier or frontier not in slugs:
+                        frontier = next((s for s in slugs if "astra" in s.lower()), None)
+                    info["tiers"] = {"cheap": cheap, "standard": standard, "frontier": frontier}
+                    info["tier_source"] = "live_catalog"
+                info["discovered"] = {
+                    "source": "codex debug models",
+                    "models": [
+                        {
+                            "slug": m["slug"],
+                            "display_name": m.get("display_name"),
+                            "priority": m.get("priority"),
+                            "visibility": m.get("visibility"),
+                            "description": m.get("description"),
+                            "default_reasoning_level": m.get("default_reasoning_level"),
+                            "supported_reasoning_levels": m.get("supported_reasoning_levels", []),
+                        }
+                        for m in sorted(
+                            live,
+                            key=lambda m: (
+                                m.get("priority") if isinstance(m.get("priority"), int) else 9999,
+                                str(m.get("slug")),
+                            ),
+                        )
+                    ],
+                }
     if detection["backend"] == "unknown":
         # Multi-provider CLIs (OpenCode, Qoder, Kilo, ...) pick models from
         # their own config; show the union catalogue so the user still sees

@@ -1,7 +1,7 @@
 {
   "name": "agent-babysitter",
   "displayName": "Agent Babysitter",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "description": "Fire-and-forget multi-agent orchestrator: spawn headless workers across 27 coding-agent CLIs (Claude Code, Codex, OpenCode, Kimi, MiniMax, Gemini, Copilot CLI, Cursor, ...), route tasks to cheap model tiers automatically, and monitor them through a non-blocking inbox and a live Background Agents board.",
   "author": "JamesonMa",
   "repository": "https://github.com/JamesonMa/agent-babysitter",

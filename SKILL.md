@@ -31,7 +31,7 @@ Omit `model` and the daemon detects the agent's real backend (CC Switch, proxies
 
 1. **DeepSeek backend → `deepseek-flash`** for workers.
 2. **MiniMax backend → `MiniMax-M3.1-Flash`** for workers. `MiniMax-M4` is MiniMax's frontier model — it is used only for delegated frontier work on the MiniMax backend, never as a default worker model.
-3. **Frontier work stays with you, the director.** With `model_policy.frontier_delegate=true`, workers take frontier tasks on their own backend's frontier model: MiniMax → `MiniMax-M4`, Anthropic → `claude-fable-5-2` (or `claude-opus-5-5` if configured), OpenAI → `gpt-6.3-astra`, DeepSeek → `deepseek-v4-pro`, Moonshot → `kimi-k3.1-pro`, Zhipu → `glm-5.4`, Qwen → `qwen4-max`, Google → `gemini-4-carbon`, MiMo → `mimo-v2.6-pro-ultraspeed`, xAI → `grok-4.7`. `model_policy.frontier_model` overrides that choice.
+3. **Frontier work stays with you, the director.** With `model_policy.frontier_delegate=true`, workers take frontier tasks on their own backend's frontier model: MiniMax → `MiniMax-M4`, Anthropic → `claude-fable-5-2` (or `claude-opus-5-5` if configured), OpenAI → `gpt-6.2-astra`, DeepSeek → `deepseek-v4-pro`, Moonshot → `kimi-k3.1-pro`, Zhipu → `glm-5.4`, Qwen → `qwen4-max`, Google → `gemini-4-carbon`, MiMo → `mimo-v2.6-pro-ultraspeed`, xAI → `grok-4.7`. `model_policy.frontier_model` overrides that choice.
 4. **Explicit `model` on a task always wins.** Inspect decisions with `babysitter_model` (`detect` / `resolve` / `policy`).
 
 ## Supported agents

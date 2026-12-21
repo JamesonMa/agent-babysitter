@@ -92,7 +92,7 @@ _CORE_SPECS: tuple[ProviderSpec, ...] = (
         npm_candidates=("@openai/codex/bin/codex.js",),
         install_hint="npm install -g @openai/codex  (this is the official OpenAI coding CLI; 'chatgpt' is an alias)",
         session_dirs=(".codex/sessions",),
-        capabilities=("headless", "jsonl", "resume", "model", "discover"),
+        capabilities=("headless", "jsonl", "resume", "model", "effort", "discover"),
     ),
     ProviderSpec(
         name="opencode",
@@ -892,11 +892,15 @@ def build_command(
                 *prefix,
                 "exec",
                 *flags,
+            ]
+            if effort:
+                args.extend(["-c", f'model_reasoning_effort="{effort}"'])
+            args.extend([
                 "resume",
                 external_session_id,
                 "--json",
                 "--skip-git-repo-check",
-            ]
+            ])
             if model:
                 args.extend(["-m", model])
             args.append(prompt)
@@ -905,11 +909,15 @@ def build_command(
             *prefix,
             "exec",
             *flags,
+        ]
+        if effort:
+            args.extend(["-c", f'model_reasoning_effort="{effort}"'])
+        args.extend([
             "--json",
             "-C",
             cwd,
             "--skip-git-repo-check",
-        ]
+        ])
         if model:
             args.extend(["-m", model])
         args.append(prompt)
@@ -1396,6 +1404,7 @@ def provider_info(
     provider: str,
     probe: bool = True,
     policy: dict[str, Any] | None = None,
+    discover: bool = False,
 ) -> dict[str, Any]:
     """Installed status, version, capabilities, modes, models, and detected backend."""
     canonical = normalize_provider(provider)
@@ -1432,7 +1441,7 @@ def provider_info(
         "detected_backend": detection["backend"],
         "detected_model": detection["detected_model"],
         "detection_source": detection["source"],
-        "models": models.models_for_provider(canonical, policy=policy),
+        "models": models.models_for_provider(canonical, policy=policy, discover=discover),
         "error": error,
     }
 
@@ -1441,16 +1450,23 @@ def list_providers(
     probe: bool = True,
     provider: str | None = None,
     policy: dict[str, Any] | None = None,
+    discover: bool | None = None,
 ) -> dict[str, Any]:
-    """Summary of all supported providers, or one provider in detail."""
+    """Summary of all supported providers, or one provider in detail.
+
+    With ``probe``/``discover`` enabled, Codex's live model catalog
+    (``codex debug models``) is included in its models metadata.
+    """
+    if discover is None:
+        discover = probe
     if provider:
-        info = provider_info(provider, probe=probe, policy=policy)
+        info = provider_info(provider, probe=probe, policy=policy, discover=discover)
         return {
             "summary": f"{info.get('provider')}: {'installed' if info.get('installed') else 'not installed'}"
             + (f" ({info.get('version')})" if info.get("version") else ""),
             "provider": info,
         }
-    infos = [provider_info(name, probe=probe, policy=policy) for name in list_provider_names()]
+    infos = [provider_info(name, probe=probe, policy=policy, discover=discover) for name in list_provider_names()]
     installed = [i for i in infos if i.get("installed")]
     missing = [i for i in infos if not i.get("installed") and i.get("provider") != "mock"]
     summary = f"{len(infos)} provider(s) supported, {len(installed)} installed"
