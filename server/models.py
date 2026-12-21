@@ -211,6 +211,8 @@ def _iter_strings(value: Any, depth: int = 0) -> list[str]:
     if isinstance(value, dict):
         out: list[str] = []
         for k, v in value.items():
+            if any(tok in str(k).lower() for tok in _SECRET_KEY_HINTS):
+                continue
             out.extend(_iter_strings(v, depth + 1))
         return out
     if isinstance(value, list):
@@ -230,7 +232,7 @@ def _cc_switch_hints(provider: str, home: Path) -> list[str]:
     try:
         obj = json.loads(raw)
     except json.JSONDecodeError:
-        return [raw]
+        return []
     if not isinstance(obj, dict):
         return _iter_strings(obj)[:30]
 
@@ -324,36 +326,80 @@ _CC_SWITCH_APP_TYPES: dict[str, tuple[str, ...]] = {
 _SECRET_KEY_HINTS = ("key", "token", "secret", "password", "auth", "oauth", "credential")
 
 
+def _looks_like_model_id(value: Any) -> bool:
+    """True for plausible model ids; rejects URLs, env-var names, and prose."""
+    if not isinstance(value, str):
+        return False
+    text = re.sub(r"\[[^\]]{1,12}\]$", "", value.strip()).strip()
+    if not text or len(text) > 120:
+        return False
+    if "://" in text or text.startswith(("http:", "https:", "api.", "www.")):
+        return False
+    if re.fullmatch(r"[A-Z][A-Z0-9_]*", text):
+        return False
+    lower = text.lower()
+    if any(tok in lower for tok in ("base_url", "api_key", "token", "secret", "password", "bearer")):
+        return False
+    if " " in text or not re.search(r"[a-zA-Z]", text):
+        return False
+    if lower.startswith("managed:") or lower in {
+        "kimi", "kimi-code", "deepseek", "openai", "anthropic", "gemini", "google",
+        "minimax", "moonshot", "zhipu", "qwen", "xai", "openrouter", "grok", "claude",
+        "codex", "hermes", "openclaw", "opencode", "nwafu-ai", "zai",
+    }:
+        return False
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", text):
+        return False
+    model_tokens = (
+        "deepseek", "mini", "kimi", "glm", "qwen", "gpt", "codex", "claude", "gemini",
+        "grok", "mimo", "sonnet", "opus", "haiku", "fable", "mythos", "llama", "mistral",
+        "mixtral", "command-r", "o1", "o3", "o4",
+    )
+    if any(tok in lower for tok in model_tokens):
+        return True
+    if "_" in text:
+        return False
+    if "/" in text:
+        return True
+    # Short ids like k3.1-pro / k3 / phi-3: require a digit/dot/hyphen and
+    # reject protocol phrases such as openai-completions.
+    if re.search(r"[0-9.-]", text):
+        return not any(junk in lower for junk in ("completions", "responses", "base-url", "baseurl"))
+    return False
+
+
 def _provider_config_hints(settings_config: Any) -> list[str]:
     """Model/URL strings from one CC Switch provider entry, skipping secrets."""
     if not isinstance(settings_config, dict):
         return []
     out: list[str] = []
 
-    def visit(value: Any, depth: int = 0) -> None:
-        if depth > 4:
+    def visit(value: Any, depth: int = 0, models_ctx: bool = False) -> None:
+        if depth > 5:
             return
         if isinstance(value, str):
             if "\n" in value:
                 out.extend(_extract_toml_values(value).values())
-            elif value.strip() and len(value) < 300:
+                out.extend(_extract_yaml_hints(value)[1])
+            elif value.strip() and len(value) < 300 and not re.fullmatch(r"[A-Z][A-Z0-9_]*", value.strip()):
                 out.append(value.strip())
         elif isinstance(value, dict):
             for k2, v2 in value.items():
                 if any(tok in str(k2).lower() for tok in _SECRET_KEY_HINTS):
                     continue
-                if isinstance(k2, str) and len(k2) < 120:
-                    # Model ids appear as keys in some CC Switch configs.
+                key_lower = str(k2).lower()
+                child_models = models_ctx or "model" in key_lower
+                if child_models and isinstance(k2, str) and _looks_like_model_id(k2):
                     out.append(k2.strip())
-                visit(v2, depth + 1)
+                visit(v2, depth + 1, child_models)
         elif isinstance(value, list):
             for item in value[:25]:
-                visit(item, depth + 1)
+                visit(item, depth + 1, models_ctx)
 
     for k, v in settings_config.items():
         if any(tok in str(k).lower() for tok in _SECRET_KEY_HINTS):
             continue
-        visit(v)
+        visit(v, 0, "model" in str(k).lower())
     seen: set[str] = set()
     uniq: list[str] = []
     for h in out:
@@ -418,7 +464,14 @@ def _cc_switch_db_hints(provider: str, home: Path) -> list[str]:
         settings_config = json.loads(chosen["settings_config"] or "{}")
     except (json.JSONDecodeError, TypeError):
         return []
-    return _provider_config_hints(settings_config)
+    if not isinstance(settings_config, dict):
+        return []
+    model, _, models = _extract_config_fields(provider, settings_config)
+    ordered: list[str] = []
+    for candidate in (model, *models, *_provider_config_hints(settings_config)):
+        if isinstance(candidate, str) and candidate and candidate not in ordered:
+            ordered.append(candidate)
+    return ordered[:60]
 
 
 def _cc_switch(provider: str, home: Path) -> tuple[list[str], str | None]:
@@ -504,6 +557,281 @@ def _parse_codex_toml(raw: str) -> tuple[str | None, list[str]]:
     return detected_model, hints
 
 
+# Live per-agent config files read by each CLI. Adding an agent here makes its
+# configured model/provider visible to detection, model metadata, and routing.
+PROVIDER_CONFIG_FILES: dict[str, tuple[str, ...]] = {
+    "opencode": (".config/opencode/opencode.json", ".opencode/opencode.json"),
+    "kimi": (".kimi/config.toml", ".kimi/config.json", ".config/kimi/config.toml"),
+    "minimax": (".minimax/config.json", ".minimax/config.toml", ".config/minimax/config.json"),
+    "pi": (".pi/agent/settings.json", ".pi/agent/models.json", ".pi/settings.json"),
+    "omp": (".omp/agent/settings.json", ".omp/config.yml", ".omp/agent/config.yml"),
+    "hermes": (".hermes/config.yaml", ".hermes/config.yml", ".hermes/config.json"),
+    "openclaw": (".openclaw/openclaw.json", ".openclaw/config.json"),
+    "copilot": (".copilot/settings.json", ".copilot/config.json"),
+    "cursor": (".cursor/cli-config.json", ".cursor/config.json", ".cursor/settings.json"),
+    "agy": (".config/antigravity/config.json", ".antigravity/config.json"),
+    "antigravity": (".config/antigravity/config.json",),
+    "gemini": (".gemini/settings.json",),
+    "qwen": (".qwen/settings.json",),
+    "qoder": (".qoder/config.json", ".qoder/settings.json"),
+    "codebuddy": (".codebuddy/settings.json", ".codebuddy/config.json"),
+    "kilo": (".kilo/config.json", ".config/kilo/config.json"),
+    "cline": (".cline/config.json", ".config/cline/config.json"),
+    "continue": (".continue/config.yaml", ".continue/config.json"),
+    "crush": (".config/crush/crush.json", ".crush/config.json"),
+    "aider": (".aider.conf.yml", ".aider.conf.yaml", ".aider.conf.json"),
+    "goose": (".config/goose/config.yaml", ".config/goose/config.yml"),
+    "amp": (".config/amp/settings.json", ".amp/settings.json"),
+    "droid": (".droid/config.json", ".config/droid/config.json"),
+    "openhands": (".openhands/config.json", ".openhands/settings.json"),
+    "grok": (".grok/config.toml",),
+    "mimo": (".config/mimocode/mimocode.jsonc", ".config/mimocode/mimocode.json", ".mimocode/mimocode.json"),
+}
+
+
+def _strip_jsonc_text(text: str) -> str:
+    """Remove // and /* */ comments and trailing commas outside strings."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_str = False
+    escape = False
+    while i < n:
+        c = text[i]
+        if in_str:
+            out.append(c)
+            if escape:
+                escape = False
+            elif c == "\\":
+                escape = True
+            elif c == '"':
+                in_str = False
+            i += 1
+            continue
+        if c == '"':
+            in_str = True
+            out.append(c)
+            i += 1
+            continue
+        if c == "/" and i + 1 < n and text[i + 1] == "/":
+            while i < n and text[i] not in "\r\n":
+                i += 1
+            continue
+        if c == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                i += 1
+            i += 2
+            continue
+        out.append(c)
+        i += 1
+    return re.sub(r",\s*([}\]])", r"\1", "".join(out))
+
+
+def _extract_yaml_hints(text: str) -> tuple[str | None, list[str], list[str]]:
+    """Lightweight YAML scan for model/provider/base_url keys and model maps."""
+    model: str | None = None
+    hints: list[str] = []
+    models: list[str] = []
+    for raw in text.splitlines():
+        line = raw.split(" #", 1)[0].rstrip()
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip())
+        m = re.match(r"^\s*(?:-\s*)?([^:#]+?):\s*(.*)$", line)
+        if not m:
+            continue
+        key = m.group(1).strip().strip("'\"")
+        val = m.group(2).strip().strip("'\"")
+        kl = key.lower()
+        if any(tok in kl for tok in ("api_key", "apikey", "token", "secret", "password", "authorization")):
+            continue
+        if kl in ("base_url", "baseurl", "api_base", "api_base_url", "endpoint") and val.startswith(("http://", "https://")):
+            hints.append(val)
+            continue
+        if kl in ("provider", "model_provider", "api_provider") and val:
+            hints.append(val)
+            continue
+        if kl.endswith("model") or kl in ("model", "default", "default_model", "model_name"):
+            if val and not val.startswith(("{", "[", "-")):
+                if _looks_like_model_id(val):
+                    hints.append(val)
+                    if model is None or kl == "model":
+                        model = val
+            continue
+        if not val and indent >= 4 and _looks_like_model_id(key):
+            if key not in models:
+                models.append(key)
+    return model, hints, models
+
+
+def _extract_config_fields(provider: str, obj: Any) -> tuple[str | None, list[str], list[str]]:
+    """Extract effective model, backend hints, and configured model ids from structured config."""
+    model: str | None = None
+    hints: list[str] = []
+    models: list[str] = []
+
+    def add_model(value: str) -> None:
+        nonlocal model
+        value = value.strip()
+        if not _looks_like_model_id(value):
+            return
+        if value not in hints:
+            hints.append(value)
+        if model is None:
+            model = value
+
+    def add_known(value: str, provider_ctx: str | None = None) -> None:
+        value = value.strip()
+        if not _looks_like_model_id(value):
+            return
+        qualified = f"{provider_ctx}/{value}" if provider_ctx and "/" not in value else value
+        for candidate in (qualified, value):
+            if candidate not in models:
+                models.append(candidate)
+
+    def visit(value: Any, provider_ctx: str | None = None, depth: int = 0) -> None:
+        if depth > 8:
+            return
+        if isinstance(value, dict):
+            for k, v in value.items():
+                kl = str(k).lower()
+                if any(tok in kl for tok in ("api_key", "apikey", "token", "secret", "password", "bearer", "credential", "authorization")):
+                    continue
+                if (
+                    kl in ("baseurl", "base_url", "apibase", "api_base", "api_base_url", "endpoint")
+                    or kl.endswith(("_base_url", "_baseurl", "_api_base", "_api_base_url"))
+                ):
+                    if isinstance(v, str) and v.startswith(("http://", "https://")):
+                        hints.append(v)
+                    visit(v, provider_ctx, depth + 1)
+                    continue
+                if kl in ("provider", "provider_name", "model_provider", "api_provider"):
+                    if isinstance(v, str) and v.strip():
+                        hints.append(v.strip())
+                    elif isinstance(v, dict):
+                        for pname, pv in v.items():
+                            visit(pv, str(pname), depth + 1)
+                    continue
+                if kl == "providers" and isinstance(v, dict):
+                    for pname, pv in v.items():
+                        visit(pv, str(pname), depth + 1)
+                    continue
+                if kl == "custom_providers" and isinstance(v, list):
+                    for item in v:
+                        if isinstance(item, dict):
+                            pname = item.get("name") or item.get("id") or item.get("provider")
+                            visit(item, str(pname) if pname else provider_ctx, depth + 1)
+                    continue
+                if (
+                    kl in ("model", "default_model", "defaultmodel", "modelid", "model_id", "selectedmodel", "currentmodel")
+                    or (kl.endswith("_model") and not kl.endswith("_model_name"))
+                ):
+                    if isinstance(v, str):
+                        add_model(v)
+                    elif isinstance(v, dict):
+                        for pk in ("primary", "default", "id", "model", "name"):
+                            pv = v.get(pk)
+                            if isinstance(pv, str):
+                                add_model(pv)
+                        visit(v, provider_ctx, depth + 1)
+                    continue
+                if kl in ("models", "model_list", "model_catalog") or kl.endswith("models"):
+                    if isinstance(v, dict):
+                        if "providers" in v and isinstance(v.get("providers"), dict):
+                            visit(v, provider_ctx, depth + 1)
+                            continue
+                        for mk, mv in v.items():
+                            explicit = mv.get("model") if isinstance(mv, dict) else None
+                            if isinstance(explicit, str) and _looks_like_model_id(explicit):
+                                add_known(explicit, provider_ctx)
+                            else:
+                                add_known(str(mk), provider_ctx)
+                            visit(mv, provider_ctx, depth + 1)
+                        continue
+                    if isinstance(v, list):
+                        for item in v:
+                            if isinstance(item, str):
+                                add_known(item, provider_ctx)
+                            elif isinstance(item, dict):
+                                for ik in ("id", "model", "slug", "name"):
+                                    iv = item.get(ik)
+                                    if isinstance(iv, str):
+                                        add_known(iv, provider_ctx)
+                                visit(item, provider_ctx, depth + 1)
+                        continue
+                if "model" in kl and isinstance(v, str) and _looks_like_model_id(v):
+                    add_known(v, provider_ctx)
+                    visit(v, provider_ctx, depth + 1)
+                    continue
+                visit(v, provider_ctx, depth + 1)
+        elif isinstance(value, list):
+            for item in value[:50]:
+                visit(item, provider_ctx, depth + 1)
+
+    visit(obj)
+    return model, hints, models
+
+
+def _parse_config_file(provider: str, path: Path) -> tuple[str | None, list[str], list[str]] | None:
+    """Parse one agent config file (JSON/JSONC/TOML/YAML) into model metadata."""
+    raw = _read_text(path)
+    if not raw.strip():
+        return None
+    suffix = path.suffix.lower()
+    if suffix in (".json", ".jsonc"):
+        try:
+            obj = json.loads(_strip_jsonc_text(raw))
+        except json.JSONDecodeError:
+            return None
+        if isinstance(obj, dict):
+            return _extract_config_fields(provider, obj)
+        return None
+    if suffix == ".toml":
+        try:
+            import tomllib  # type: ignore
+
+            obj = tomllib.loads(raw)
+        except Exception:
+            vals = _extract_toml_values(raw)
+            return vals.get("model"), list(vals.values()), []
+        if not isinstance(obj, dict):
+            return None
+        if provider == "grok":
+            models_cfg = obj.get("models") if isinstance(obj.get("models"), dict) else {}
+            default_alias = models_cfg.get("default")
+            model_map = obj.get("model") if isinstance(obj.get("model"), dict) else {}
+            entry = (
+                model_map.get(default_alias)
+                if isinstance(model_map, dict) and isinstance(default_alias, str)
+                else None
+            )
+            entry = entry if isinstance(entry, dict) else {}
+            effective = entry.get("model") or default_alias
+            base_url = entry.get("base_url")
+            hints: list[str] = []
+            if isinstance(effective, str):
+                hints.append(effective)
+            if isinstance(base_url, str) and base_url.startswith(("http://", "https://")):
+                hints.append(base_url)
+            configured: list[str] = []
+            for candidate in (default_alias, effective):
+                if isinstance(candidate, str) and candidate and candidate not in configured:
+                    configured.append(candidate)
+            for alias, item in model_map.items():
+                if isinstance(item, dict) and isinstance(item.get("model"), str):
+                    if item["model"] not in configured:
+                        configured.append(item["model"])
+                if isinstance(alias, str) and alias not in configured:
+                    configured.append(alias)
+            return (effective if isinstance(effective, str) else None), hints, configured
+        return _extract_config_fields(provider, obj)
+    if suffix in (".yaml", ".yml"):
+        return _extract_yaml_hints(raw)
+    return None
+
+
 def detect_for_provider(
     provider: str,
     env: Mapping[str, str] | None = None,
@@ -523,20 +851,32 @@ def detect_for_provider(
         sources.append("env")
 
     detected_model: str | None = None
+    configured_models: list[str] = []
     config_hints: list[str] = []
     cc_hints: list[str] = []
     cc_sources: list[str] = []
+    settings: dict[str, Any] = {}
+    env_block: dict[str, Any] = {}
+
+    def add_configured(value: Any) -> None:
+        if not isinstance(value, str):
+            return
+        cleaned = re.sub(r"\[[^\]]{1,12}\]$", "", value).strip()
+        if cleaned and _looks_like_model_id(cleaned) and cleaned not in configured_models:
+            configured_models.append(cleaned)
 
     if provider in ("claude", "claude-code"):
         settings_path = home_path / ".claude" / "settings.json"
         raw = _read_text(settings_path)
-        env_block: dict[str, Any] = {}
         if raw:
             try:
-                settings = json.loads(raw)
-                if isinstance(settings, dict):
+                loaded = json.loads(_strip_jsonc_text(raw))
+                if isinstance(loaded, dict):
+                    settings = loaded
                     env_block = settings.get("env") if isinstance(settings.get("env"), dict) else {}
                     for key, val in env_block.items():
+                        if any(sec in key.lower() for sec in _SECRET_KEY_HINTS):
+                            continue
                         if isinstance(val, str) and any(
                             token in key.upper() for token in ("MODEL", "BASE_URL", "ANTHROPIC")
                         ):
@@ -550,6 +890,16 @@ def detect_for_provider(
                 config_hints.append(raw[:2000])
             if config_hints or detected_model:
                 sources.append("~/.claude/settings.json")
+            for key, val in env_block.items():
+                if isinstance(val, str) and (
+                    key.upper().endswith("_MODEL") or key.upper() in ("ANTHROPIC_MODEL", "CLAUDE_CODE_MODEL", "ANTHROPIC_SMALL_FAST_MODEL")
+                ):
+                    add_configured(val)
+            model_settings = settings.get("modelSettings")
+            if isinstance(model_settings, dict):
+                for key in model_settings.keys():
+                    add_configured(str(key))
+            add_configured(detected_model)
         cc, cc_source = _cc_switch(provider, home_path)
         if cc:
             cc_hints.extend(cc)
@@ -569,39 +919,35 @@ def detect_for_provider(
                 detected_model = vals.get("model") or detected_model
                 if vals:
                     sources.append("~/.codex/config.toml")
+            for match in re.findall(r'(?m)^\s*model\s*=\s*["\']([^"\']+)["\']', raw):
+                add_configured(match)
+            add_configured(detected_model)
         cc, cc_source = _cc_switch(provider, home_path)
         if cc:
             cc_hints.extend(cc)
             cc_sources.append(cc_source)
     else:
-        # Generic provider config directory: ~/.<provider>/config.{json,toml}
-        pdir = home_path / f".{provider}"
-        for name in ("config.json", "config.toml", "settings.json"):
-            raw = _read_text(pdir / name)
-            if not raw:
+        # Uniform live-config reading for every agent: known config paths
+        # (JSON/JSONC/TOML/YAML), then legacy ~/.<provider>/config.* fallbacks.
+        rel_paths = list(PROVIDER_CONFIG_FILES.get(provider, ()))
+        for rel in (f".{provider}/config.json", f".{provider}/config.toml", f".{provider}/settings.json"):
+            if rel not in rel_paths:
+                rel_paths.append(rel)
+        for rel in rel_paths:
+            path = home_path / rel
+            if not path.is_file():
                 continue
-            if name.endswith(".json"):
-                try:
-                    obj = json.loads(raw)
-                    if isinstance(obj, dict):
-                        for key in ("model", "baseUrl", "base_url", "apiBase", "url"):
-                            val = obj.get(key)
-                            if isinstance(val, str):
-                                config_hints.append(val)
-                                if key == "model" and detected_model is None:
-                                    detected_model = val
-                        env_block = obj.get("env")
-                        if isinstance(env_block, dict):
-                            for val in env_block.values():
-                                if isinstance(val, str):
-                                    config_hints.append(val)
-                except json.JSONDecodeError:
-                    config_hints.append(raw[:2000])
-            else:
-                vals = _extract_toml_values(raw)
-                config_hints.extend(vals.values())
-                detected_model = vals.get("model") or detected_model
-            sources.append(f"~/.{provider}/{name}")
+            parsed = _parse_config_file(provider, path)
+            if parsed is None:
+                continue
+            model, file_hints, file_models = parsed
+            config_hints.extend(file_hints)
+            if model and not detected_model:
+                detected_model = model
+            add_configured(model)
+            for m in file_models:
+                add_configured(m)
+            sources.append(f"~/{rel}")
         cc, cc_source = _cc_switch(provider, home_path)
         if cc:
             cc_hints.extend(cc)
@@ -639,36 +985,54 @@ def detect_for_provider(
     # knows the real upstream.
     all_hints = hints + config_hints
     backend = fingerprint_backend(*all_hints)
+    cc_used = False
     if cc_hints and backend in ("unknown", "local"):
         cc_backend = fingerprint_backend(*cc_hints)
         if cc_backend != "unknown":
             backend = cc_backend
             all_hints = all_hints + cc_hints
             sources.extend(cc_sources)
+            cc_used = True
     if backend == "unknown":
         backend = _NATIVE_BACKEND.get(provider, "unknown")
+    if cc_hints and (cc_used or not config_hints):
+        added = 0
+        for hint in cc_hints:
+            if "/" in hint and hint.split("/", 1)[0].lower() in {"kimi-code", "nwafu-ai"}:
+                continue
+            if _looks_like_model_id(hint):
+                add_configured(hint)
+                added += 1
+                if added >= 16:
+                    break
 
-    if detected_model is None:
-        # Look for a model-looking hint in config strings (never URLs/endpoints).
-        for hint in all_hints:
+    def pick_model(candidate_hints: list[str]) -> str | None:
+        for hint in candidate_hints:
+            if not _looks_like_model_id(hint):
+                continue
             lower = hint.lower()
             if "://" in hint or lower.startswith(("http:", "https:", "api.", "www.")):
                 continue
             if any(pat in lower for pat in ("deepseek", "minimax", "kimi", "glm-", "qwen", "gpt-", "claude", "gemini", "mimo-", "grok-")):
-                if "/" in hint and not any(p in lower for p in ("deepseek/", "minimax/", "moonshot/", "zhipu/", "qwen/", "openai/", "anthropic/", "google/", "mimo/", "xai/", "openrouter/")):
-                    continue
-                detected_model = hint.strip()
-                break
+                return hint.strip()
+        return None
+
+    if detected_model is None and cc_hints and (cc_used or not config_hints):
+        detected_model = pick_model(cc_hints)
+    if detected_model is None:
+        detected_model = pick_model(all_hints)
 
     # Claude Code writes extended-context suffixes like "deepseek-flash[1M]";
     # the API model id itself is the bare name.
     if isinstance(detected_model, str):
         detected_model = re.sub(r"\[[^\]]{1,12}\]$", "", detected_model).strip() or detected_model
+    add_configured(detected_model)
 
     return {
         "provider": provider,
         "backend": backend,
         "detected_model": detected_model,
+        "configured_models": configured_models,
         "source": ", ".join(dict.fromkeys(sources)) or "default",
         "hints": all_hints[:20],
     }
@@ -1000,7 +1364,24 @@ def models_for_provider(
         detection["backend"], policy=policy, detected_model=detection["detected_model"]
     )
     info["source"] = detection["source"]
+    configured = list(detection.get("configured_models") or [])
+    if configured:
+        info["configured_models"] = configured
+        for model in reversed(configured):
+            if model not in info["known"]:
+                info["known"] = [model, *info["known"]]
     canonical = (provider or "").strip().lower()
+    if canonical in ("claude", "claude-code"):
+        info["aliases"] = dict(CLAUDE_CODE_ALIASES)
+    # Even when an agent is redirected to another backend (e.g. Claude Code
+    # pointing at DeepSeek via settings.json, or Grok mapped to a gateway
+    # model), keep the agent's own native model ids in `known` so every model
+    # the CLI accepts stays selectable through explicit `model`.
+    native_backend = _NATIVE_BACKEND.get("claude" if canonical == "claude-code" else canonical)
+    if native_backend and native_backend != detection["backend"]:
+        for model in KNOWN_MODELS.get(native_backend, ()):
+            if model not in info["known"]:
+                info["known"] = [*info["known"], model]
     if discover and canonical in ("codex", "chatgpt") and detection["backend"] == "openai":
         live = discover_cli_models("codex", force=force_discover)
         if live:
@@ -1016,6 +1397,9 @@ def models_for_provider(
             )
             if visible:
                 slugs = [str(m["slug"]) for m in visible]
+                for model in configured:
+                    if model not in slugs:
+                        slugs.append(model)
                 info["known"] = slugs
                 explicit = None
                 if isinstance(policy, Mapping):

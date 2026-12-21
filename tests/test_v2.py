@@ -468,6 +468,174 @@ class ModelRoutingTests(unittest.TestCase):
         finally:
             _cleanup_home(home)
 
+    def test_claude_code_uses_deepseek_from_settings_json(self) -> None:
+        home = _make_home({})
+        try:
+            (home / ".claude").mkdir(parents=True, exist_ok=True)
+            (home / ".claude" / "settings.json").write_text(json.dumps({
+                "env": {
+                    "ANTHROPIC_AUTH_TOKEN": "sk-secret-do-not-leak",
+                    "ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic",
+                    "ANTHROPIC_MODEL": "deepseek-flash[1M]",
+                    "ANTHROPIC_DEFAULT_SONNET_MODEL": "deepseek-flash[1M]",
+                    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "deepseek-flash[1M]",
+                    "ANTHROPIC_DEFAULT_OPUS_MODEL": "deepseek-v4-pro[1M]",
+                },
+                "modelSettings": {
+                    "claude-haiku-5-5": {},
+                    "claude-opus-5-5": {},
+                    "claude-sonnet-5-5": {},
+                },
+            }), encoding="utf-8")
+            det = models.detect_for_provider("claude", env={}, home=home)
+            self.assertEqual(det["backend"], "deepseek")
+            self.assertEqual(det["detected_model"], "deepseek-flash")
+            self.assertIn("~/.claude/settings.json", det["source"])
+            self.assertNotIn("sk-secret-do-not-leak", json.dumps(det))
+            # The [1M] suffix is stripped from configured model ids too.
+            self.assertIn("deepseek-flash", det["configured_models"])
+            self.assertIn("deepseek-v4-pro", det["configured_models"])
+            self.assertIn("claude-opus-5-5", det["configured_models"])
+            info = models.models_for_provider("claude", env={}, home=home)
+            self.assertEqual(info["backend"], "deepseek")
+            self.assertIn("deepseek-flash", info["configured_models"])
+            self.assertIn("deepseek-v4-pro", info["known"])
+            self.assertIn("claude-mythos-5-2", info["known"])
+            dec = models.resolve_model("claude", tier="cheap", env={}, home=home)
+            self.assertEqual(dec["backend"], "deepseek")
+            self.assertEqual(dec["model"], "deepseek-flash")
+            # Claude Code takes any explicit model id overridingly.
+            cmd = providers.build_command("claude", "hi", ".", model="claude-mythos-5-2")
+            self.assertIn("--model", cmd.argv)
+            self.assertIn("claude-mythos-5-2", cmd.argv)
+        finally:
+            _cleanup_home(home)
+
+    def test_uniform_config_detection_for_all_agents(self) -> None:
+        import sqlite3
+
+        home = _make_home({
+            ".config/opencode/opencode.json": json.dumps({
+                "model": "deepseek/deepseek-v4-pro",
+                "provider": {
+                    "deepseek": {
+                        "options": {"baseURL": "https://api.deepseek.com/v1"},
+                        "models": {"deepseek-flash": {}, "deepseek-v4-pro": {}},
+                    },
+                },
+            }),
+            ".openclaw/openclaw.json": json.dumps({
+                "agents": {"defaults": {"model": {"primary": "deepseek/deepseek-flash"}}},
+                "models": {"providers": {
+                    "deepseek": {
+                        "baseUrl": "https://api.deepseek.com",
+                        "models": [{"id": "deepseek-flash"}, {"id": "deepseek-v4-pro"}],
+                    },
+                }},
+            }),
+            ".hermes/config.yaml": (
+                "custom_providers:\n"
+                "  - name: deepseek\n"
+                "    base_url: https://api.deepseek.com\n"
+                "    models:\n"
+                "      deepseek-v4-pro:\n"
+                "        context_length: 1000000\n"
+                "      deepseek-v4-flash:\n"
+                "        context_length: 1000000\n"
+                "model:\n"
+                "  default: deepseek-v4-pro\n"
+                "  provider: deepseek\n"
+            ),
+            ".grok/config.toml": (
+                '[models]\ndefault = "grok-4.5"\n\n'
+                '[model."grok-4.5"]\nmodel = "claude-opus-5-5"\n'
+                'base_url = "https://api.nwafu-ai.cn/v1"\n'
+            ),
+            ".codebuddy/settings.json": json.dumps({"model": "gpt-6.1-sol"}),
+            ".copilot/config.json": (
+                "// managed automatically\n"
+                "{\n"
+                '  "firstLaunchAt": "2026-10-08T11:29:47.390Z",\n'
+                '  "appTipShown": true,\n'
+                "}\n"
+            ),
+            ".gemini/settings.json": json.dumps({"security": {"auth": {"selectedType": "gemini-api-key"}}}),
+            ".cc-switch/settings.json": json.dumps({"currentProviderGemini": "provider-gemini"}),
+        })
+        try:
+            db_path = home / ".cc-switch" / "cc-switch.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                "CREATE TABLE providers (id TEXT, app_type TEXT, name TEXT, settings_config TEXT, "
+                "is_current INTEGER, category TEXT)"
+            )
+            conn.execute(
+                "INSERT INTO providers VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    "provider-gemini", "gemini", "nwafugpt",
+                    json.dumps({
+                        "env": {
+                            "GOOGLE_GEMINI_BASE_URL": "https://api.nwafu-ai.cn/v1",
+                            "GEMINI_MODEL": "claude-opus-5-5",
+                        }
+                    }),
+                    1, None,
+                ),
+            )
+            conn.commit()
+            conn.close()
+
+            opencode = models.detect_for_provider("opencode", env={}, home=home)
+            self.assertEqual(opencode["backend"], "deepseek")
+            self.assertEqual(opencode["detected_model"], "deepseek/deepseek-v4-pro")
+            self.assertIn("deepseek/deepseek-flash", opencode["configured_models"])
+            self.assertIn("opencode.json", opencode["source"])
+
+            openclaw = models.detect_for_provider("openclaw", env={}, home=home)
+            self.assertEqual(openclaw["backend"], "deepseek")
+            self.assertEqual(openclaw["detected_model"], "deepseek/deepseek-flash")
+            self.assertIn("deepseek/deepseek-v4-pro", openclaw["configured_models"])
+
+            hermes = models.detect_for_provider("hermes", env={}, home=home)
+            self.assertEqual(hermes["backend"], "deepseek")
+            self.assertEqual(hermes["detected_model"], "deepseek-v4-pro")
+            self.assertIn("deepseek-v4-flash", hermes["configured_models"])
+            self.assertIn("config.yaml", hermes["source"])
+
+            grok = models.detect_for_provider("grok", env={}, home=home)
+            self.assertEqual(grok["backend"], "anthropic")
+            self.assertEqual(grok["detected_model"], "claude-opus-5-5")
+            self.assertIn("grok-4.5", grok["configured_models"])
+
+            codebuddy = models.detect_for_provider("codebuddy", env={}, home=home)
+            self.assertEqual(codebuddy["backend"], "openai")
+            self.assertEqual(codebuddy["detected_model"], "gpt-6.1-sol")
+
+            copilot = models.detect_for_provider("copilot", env={}, home=home)
+            self.assertEqual(copilot["backend"], "openai")
+            self.assertIsNone(copilot["detected_model"])
+            self.assertIn("config.json", copilot["source"])
+
+            gemini = models.detect_for_provider("gemini", env={}, home=home)
+            self.assertEqual(gemini["backend"], "anthropic")
+            self.assertEqual(gemini["detected_model"], "claude-opus-5-5")
+            self.assertNotEqual(gemini["detected_model"], "GOOGLE_GEMINI_BASE_URL")
+            self.assertIn("cc-switch.db", gemini["source"])
+
+            # Configured models surface in provider metadata and stay routable.
+            oc_info = models.models_for_provider("opencode", env={}, home=home)
+            self.assertIn("deepseek/deepseek-v4-pro", oc_info["known"])
+            self.assertIn("deepseek/deepseek-flash", oc_info["known"])
+            self.assertEqual(oc_info["configured_models"][0], "deepseek/deepseek-v4-pro")
+            dec = models.resolve_model(
+                "opencode", tier="cheap", explicit_model="deepseek/deepseek-v4-pro",
+                env={}, home=home,
+            )
+            self.assertEqual(dec["model"], "deepseek/deepseek-v4-pro")
+            self.assertEqual(dec["rule"], "explicit_model")
+        finally:
+            _cleanup_home(home)
+
     def test_unknown_tier_rejected(self) -> None:
         with self.assertRaises(ValueError):
             models.resolve_model("claude", tier="turbo")

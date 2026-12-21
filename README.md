@@ -67,11 +67,14 @@ Give each worker a `tier` so the router knows how much brain power the job deser
 Providers are often redirected behind the scenes (CC Switch, proxies, custom base URLs). The router reads the **effective** configuration and resolves what backend an agent is really using:
 
 - environment variables: `ANTHROPIC_BASE_URL`, `ANTHROPIC_MODEL`, `ANTHROPIC_DEFAULT_*_MODEL`, `OPENAI_BASE_URL`, `OPENAI_MODEL`, `<PROVIDER>_BASE_URL`, `<PROVIDER>_MODEL`, …
-- `~/.claude/settings.json` and `~/.codex/config.toml`
-- **CC Switch** — legacy `~/.cc-switch/config.json` **and** CC Switch v4's `~/.cc-switch/cc-switch.db` (SQLite) + `settings.json`
-- `~/.<provider>/config.json|toml|settings.json`
+- **Every agent's live config file** — not just Claude and Codex. Each file is parsed as JSON, JSONC (comments allowed), TOML, or YAML, and yields the effective model, backend fingerprints (provider/base URL/model), and the agent's configured model list:
+  - `~/.claude/settings.json` (`env`, `modelSettings`) and `~/.codex/config.toml` (`model`, profiles, `model_providers`)
+  - `~/.config/opencode/opencode.json`, `~/.openclaw/openclaw.json`, `~/.hermes/config.yaml`, `~/.grok/config.toml`, `~/.codebuddy/settings.json`, `~/.gemini/settings.json`, `~/.copilot/config.json`, `~/.continue/config.yaml`, `~/.config/mimocode/mimocode.jsonc`, plus `~/.<provider>/config.*` / `settings.*` and `~/.config/<provider>/...` for the remaining providers
+- **CC Switch** — legacy `~/.cc-switch/config.json` **and** CC Switch v4's `~/.cc-switch/cc-switch.db` (SQLite) + `settings.json`. CC Switch fills in only when the live config files say nothing or point at the local proxy; its env-var names (e.g. `GOOGLE_GEMINI_BASE_URL`) are never mistaken for model ids.
 
-Claude Code's extended-context suffix (`deepseek-flash[1M]`) is stripped to the real API model id. When no hints exist, the provider's native backend is assumed (Claude → Anthropic, Codex → OpenAI, Kimi → Moonshot, MiniMax → MiniMax, Gemini → Google, Qwen → Qwen, MiMo → MiMo, Grok → xAI).
+Example: a machine whose `~/.claude/settings.json` points `ANTHROPIC_BASE_URL` at `https://api.deepseek.com/anthropic` with `ANTHROPIC_MODEL=deepseek-flash[1M]` is detected as **backend `deepseek`, model `deepseek-flash`** — and the same reading applies to OpenCode (`deepseek/deepseek-v4-pro` from `opencode.json`), OpenClaw (`deepseek/deepseek-flash`), Hermes (`deepseek-v4-pro` from `config.yaml`), Grok (gateway-mapped `claude-opus-5-5`), CodeBuddy (`gpt-6.1-sol`), and Gemini (via CC Switch when `settings.json` has no model).
+
+Claude Code's extended-context suffix (`deepseek-flash[1M]`) is stripped to the real API model id. Configured models are exposed as `models.configured_models` and merged into `models.known`, together with the agent's native model ids (so Claude Code still lists all Anthropic ids even when redirected to DeepSeek, and Grok keeps xAI ids alongside its gateway model). An explicit `model` is passed through for every provider via its own model flag. When no hints exist, the provider's native backend is assumed (Claude → Anthropic, Codex → OpenAI, Kimi → Moonshot, MiniMax → MiniMax, Gemini → Google, Qwen → Qwen, MiMo → MiMo, Grok → xAI).
 
 ### Routing rules
 
@@ -103,7 +106,7 @@ Known sibling ids (e.g. `claude-opus-5-5`, `claude-mythos-5-2`, `gpt-6.2-astra`,
 
 ### How Claude Code and Codex handle models
 
-- **Claude Code** (`claude --model`): accepts the tier aliases `haiku`, `sonnet`, `opus`, `fable`, `mythos` or a full model id. Aliases resolve through `ANTHROPIC_DEFAULT_<ALIAS>_MODEL` (in `~/.claude/settings.json` `env` or the shell), and `ANTHROPIC_MODEL` overrides the default for new sessions. Current ids verified from Claude Code 2.1.x: `claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-opus-5-5`, `claude-fable-5-2`, `claude-mythos-5-2` (plus older 4.x/5.0 ids). Extended-context suffixes like `deepseek-flash[1M]` are stripped to the real API id when detecting. Claude Code's reasoning effort flag is `--effort low|medium|high|xhigh|max` (supported by our adapter).
+- **Claude Code** (`claude --model`): accepts the tier aliases `haiku`, `sonnet`, `opus`, `fable`, `mythos` or a full model id — every id is passed through unchanged, so both Anthropic models and redirect targets such as DeepSeek work. Aliases resolve through `ANTHROPIC_DEFAULT_<ALIAS>_MODEL` (in `~/.claude/settings.json` `env` or the shell), and `ANTHROPIC_MODEL` overrides the default for new sessions. Current ids verified from Claude Code 2.1.x: `claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-opus-5-5`, `claude-fable-5-2`, `claude-mythos-5-2` (plus older 4.x/5.0 ids). Their `models` metadata also exposes `aliases` and keeps every native Anthropic id in `known` even when detection reports backend `deepseek` (for example from `~/.claude/settings.json`). Extended-context suffixes like `deepseek-flash[1M]` are stripped to the real API id when detecting. Claude Code's reasoning effort flag is `--effort low|medium|high|xhigh|max` (supported by our adapter).
 - **Codex** (`codex exec -m/--model`): model comes from `-m`, config.toml `model`/profiles, or the built-in catalog. Run `codex debug models` to see the live catalog — Codex 0.171 exposes 14 entries (visible: `gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.1-terra`, `gpt-6.1-sol`, `gpt-6-astra`, `gpt-6-sol`, `gpt-6-luna`, `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna`, `gpt-5.5`; hidden: Daybreak Blue/Red, `codex-auto-review`). Reasoning effort is passed as `-c model_reasoning_effort="<level>"` (our adapter wires `effort` to this). Calling `babysitter_providers({"probe": true})` includes the live Codex catalog under `models.discovered` and derives the tier models from it, so future model updates don't require editing the static catalog. Static defaults are updated too: cheap `gpt-6-luna`, standard `gpt-6.2-sol`, frontier `gpt-6.2-astra`.
 
 ### Policy example
@@ -379,7 +382,7 @@ tests/                          Python + Node test suites
 
 ```bash
 python tests/test_babysitter.py     # 37 tests: policy, modes, daemon, MCP e2e
-python tests/test_v2.py             # 96 tests: providers/models, updater security, director scoping, inbox, installer, board assets
+python tests/test_v2.py             # 98 tests: providers/models, updater security, director scoping, inbox, installer, board assets
 node --test sidecars/board/state.test.mjs sidecars/board/daemon_api.test.mjs sidecars/board/board_v2.test.mjs   # 19 tests
 ```
 

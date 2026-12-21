@@ -339,6 +339,9 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "List every supported coding agent with installed status, CLI path, version, "
             "capabilities, modes, install hint, and detected backend/effective model. "
+            "Each agent's live config files (JSON/JSONC/TOML/YAML, plus CC Switch) are read "
+            "for its backend, effective model, and `models.configured_models` (merged into "
+            "`models.known` alongside the agent's native model ids). "
             "Pass `provider` for one agent; `probe=true` runs `--version` and, for Codex, "
             "queries the live model catalog (`codex debug models`) under `models.discovered`."
         ),
