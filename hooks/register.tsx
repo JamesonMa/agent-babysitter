@@ -30,6 +30,7 @@ const GLYPH: Record<string, string> = {
   running: '●',
   queued: '○',
   waiting_approval: '◐',
+  live: '◉',
   completed: '✓',
   failed: '✗',
   stopped: '■',
@@ -56,11 +57,13 @@ function countsLine(state: PanelState): string {
   const running = state.counts.running ?? 0
   const queued = state.counts.queued ?? 0
   const waiting = state.counts.waiting_approval ?? 0
+  const live = state.counts.live ?? 0
   const done = state.counts.completed ?? 0
   const failed = state.counts.failed ?? 0
   if (running) parts.push(`${running} running`)
   if (queued) parts.push(`${queued} queued`)
   if (waiting) parts.push(`${waiting} waiting approval`)
+  if (live) parts.push(`${live} live`)
   if (done) parts.push(`${done} done`)
   if (failed) parts.push(`${failed} failed`)
   return parts.length ? parts.join(' · ') : 'no sessions'
@@ -71,9 +74,10 @@ function activeSessions(sessions: PanelSession[]): PanelSession[] {
     waiting_approval: 0,
     running: 1,
     queued: 2,
-    failed: 3,
-    completed: 4,
-    stopped: 5,
+    live: 3,
+    failed: 4,
+    completed: 5,
+    stopped: 6,
   }
   return [...sessions].sort(
     (a, b) => (order[a.status] ?? 9) - (order[b.status] ?? 9),
@@ -187,7 +191,8 @@ export const register: Register = on => {
 
     const state = await read($, panel)
     const busy = state.sessions.some(
-      s => s.status === 'running' || s.status === 'queued' || s.status === 'waiting_approval',
+      s => s.status === 'running' || s.status === 'queued' || s.status === 'waiting_approval'
+        || s.status === 'live',
     )
     if (!busy && state.approvals.length === 0) {
       return next(e)

@@ -2,12 +2,12 @@
 const REFRESH_MS = 2000
 
 const GLYPH = {
-  running: '●', queued: '○', waiting_approval: '◐',
+  running: '●', queued: '○', waiting_approval: '◐', live: '◉',
   completed: '✓', failed: '✗', stopped: '■',
 }
 const CHIP = {
   running: 'running', queued: 'queued', waiting_approval: 'needs approval',
-  completed: 'done', failed: 'failed', stopped: 'stopped',
+  live: 'idle, ready', completed: 'done', failed: 'failed', stopped: 'stopped',
 }
 
 // One vocabulary across the CLIs; per-provider flags come from the daemon's
@@ -22,7 +22,7 @@ const FALLBACK_CATALOG = [
       default: [], plan: ['--permission-mode', 'plan'], manual: ['--permission-mode', 'default'],
       edits: ['--permission-mode', 'acceptEdits'], auto: ['--permission-mode', 'auto'],
     },
-    models: { backend: 'anthropic', tiers: { cheap: 'claude-haiku-5-5', standard: 'claude-sonnet-5-5', frontier: null }, known: ['claude-fable-5-2', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-opus-5', 'claude-sonnet-5'], frontier: { owner: 'director', delegate_model: 'claude-fable-5-2' } },
+    models: { backend: 'anthropic', tiers: { cheap: 'claude-haiku-5-5', standard: 'claude-sonnet-5-6', frontier: null }, known: ['claude-fable-5-2', 'claude-opus-5-6', 'claude-sonnet-5-6', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-opus-5', 'claude-sonnet-5'], frontier: { owner: 'director', delegate_model: 'claude-fable-5-2' } },
   },
   {
     name: 'codex', display_name: 'OpenAI Codex', modes: ['default', 'plan', 'manual', 'edits', 'auto'],
@@ -37,7 +37,7 @@ const FALLBACK_CATALOG = [
   },
   {
     name: 'opencode', display_name: 'OpenCode', modes: ['default', 'plan', 'auto'],
-    default_mode: 'auto', install_hint: 'npm install -g opencode-ai',
+    default_mode: 'auto', install_hint: 'npm install -g @opencode/cli',
     mode_flags: { default: [], plan: ['--agent', 'plan'], auto: ['--agent', 'build', '--auto'] },
     models: { backend: 'unknown', configured: true, tiers: { cheap: null, standard: null, frontier: null }, known: [] },
   },
@@ -63,6 +63,18 @@ const state = {
   sessions: [],
   approvals: [],
   providers: [],
+  swarms: [],
+  selectedSwarm: null,
+  swarmDraft: '',
+  swarmDraftSwarm: null,
+  swarmDmTarget: '',
+  swarmFocusComposer: false,
+  // The composer is created once and reused, so a poll cannot steal the
+  // caret from somebody who is typing.
+  swarmInput: null,
+  swarmSendBtn: null,
+  swarmCancelBtn: null,
+  swarmLabel: null,
   version: '',
   update: null,
   counts: {},
@@ -256,7 +268,10 @@ async function postAction(body) {
 // --- helpers -------------------------------------------------------------
 
 function isActive(s) {
+  // `live` is a swarm member waiting for a message: it is not finished, so it
+  // belongs with the active agents rather than with Recent.
   return s.status === 'running' || s.status === 'queued' || s.status === 'waiting_approval'
+    || s.status === 'live'
 }
 
 function label(s) {
@@ -982,6 +997,7 @@ function renderTelemetry(c, pending) {
   const items = [
     { key: 'running', count: c.running, label: 'running', tab: 'active', cls: 'running' },
     { key: 'queued', count: c.queued, label: 'queued', tab: 'active', cls: '' },
+    { key: 'live', count: c.live, label: 'live', tab: 'active', cls: 'live' },
     { key: 'approval', count: pending, label: 'approvals', tab: 'approvals', cls: pending ? 'approval' : '' },
     { key: 'done', count: c.completed, label: 'done', tab: 'recent', cls: 'done' },
     { key: 'failed', count: c.failed, label: 'failed', tab: 'recent', cls: c.failed ? 'failed' : '' },
@@ -1177,10 +1193,233 @@ function invalidatePaint() {
   })
 }
 
+// --- swarms --------------------------------------------------------------
+
+function currentSwarm() {
+  if (!state.swarms.length) return null
+  return state.swarms.find(s => s.swarmId === state.selectedSwarm) || state.swarms[0]
+}
+
+// The composer lives outside the rebuilt panel: the board polls every two
+// seconds, and recreating the input on every poll would steal the caret
+// while somebody is typing.
+function renderSwarmComposer(swarm) {
+  const host = $('#swarm-composer')
+  if (!host) return
+  if (!state.swarmInput) {
+    host.textContent = ''
+    const composer = el('div', 'swarm-composer')
+    composer.append(el('span', 'swarm-composer-label', ''))
+    const input = el('input', 'swarm-input')
+    input.id = 'swarm-dm-text'
+    input.type = 'text'
+    input.autocomplete = 'off'
+    input.oninput = e => {
+      state.swarmDraft = e.target.value
+      const swarm = currentSwarm()
+      if (swarm) state.swarmDraftSwarm = swarm.swarmId
+    }
+    input.onkeydown = e => {
+      if (e.key === 'Enter') submitSwarmMessage(currentSwarm())
+    }
+    composer.append(input)
+    composer.append(button('Post', 'primary small', () => submitSwarmMessage(currentSwarm())))
+    composer.append(button('Cancel', 'ghost small hidden', () => {
+      state.swarmDmTarget = ''
+      state.swarmDraft = ''
+      render()
+    }))
+    host.append(composer)
+    state.swarmInput = input
+    state.swarmSendBtn = composer.querySelector('.btn.primary')
+    state.swarmCancelBtn = composer.querySelector('.btn.ghost')
+    state.swarmLabel = composer.querySelector('.swarm-composer-label')
+  }
+  const target = swarm ? state.swarmDmTarget : ''
+  const closed = Boolean(swarm && swarm.closed)
+  const disabled = !swarm || closed
+  // A draft belongs to the swarm it was written for: never carry it to a
+  // different swarm, where it could be sent to the wrong peer.
+  if (swarm && state.swarmDraftSwarm && state.swarmDraftSwarm !== swarm.swarmId) {
+    state.swarmDraft = ''
+    state.swarmDmTarget = ''
+    if (state.swarmInput) state.swarmInput.value = ''
+  }
+  if (swarm && !state.swarmDraftSwarm) state.swarmDraftSwarm = swarm.swarmId
+  if (state.swarmLabel) {
+    setText(
+      state.swarmLabel,
+      !swarm
+        ? 'No swarm yet — nothing to post to.'
+        : closed
+          ? 'This swarm is closed.'
+          : target
+            ? 'Direct message to ' + target + ' — it will wake them.'
+            : 'Post a note to the board — it does not wake anyone.',
+    )
+  }
+  if (state.swarmInput) {
+    state.swarmInput.disabled = disabled
+    state.swarmInput.placeholder = disabled
+      ? (closed ? 'Swarm is closed' : 'Create a swarm first…')
+      : target
+        ? 'Message ' + target + '…'
+        : 'Write a board note…'
+    if (state.swarmInput.value !== state.swarmDraft) {
+      state.swarmInput.value = state.swarmDraft
+    }
+  }
+  if (state.swarmSendBtn) {
+    state.swarmSendBtn.disabled = disabled
+    setText(state.swarmSendBtn, target ? 'Send DM' : 'Post')
+  }
+  if (state.swarmCancelBtn) state.swarmCancelBtn.classList.toggle('hidden', !target)
+  if (state.swarmFocusComposer && state.swarmInput) {
+    state.swarmFocusComposer = false
+    state.swarmInput.focus()
+  }
+}
+
+function renderSwarmPanel() {
+  const host = $('#swarm-body')
+  if (!host) return
+  host.textContent = ''
+  const swarm = currentSwarm()
+  if (!swarm) {
+    host.append(el('div', 'swarm-empty', 'No swarms yet. Create one with babysitter_swarm.'))
+    renderSwarmComposer(null)
+    return
+  }
+
+  const head = el('div', 'swarm-head')
+  const title = el('div', 'swarm-title')
+  title.append(el('strong', '', swarm.name))
+  if (swarm.closed) title.append(el('span', 'swarm-closed', 'closed'))
+  head.append(title)
+  const meta = [
+    swarm.members.length + ' member' + (swarm.members.length === 1 ? '' : 's'),
+    swarm.turnsUsed + '/' + swarm.turnBudget + ' wake-ups',
+  ]
+  if (swarm.director) meta.push('by ' + swarm.director)
+  head.append(el('span', 'swarm-meta', meta.join(' · ')))
+  host.append(head)
+
+  if (state.swarms.length > 1) {
+    const picker = el('select', 'swarm-picker')
+    for (const s of state.swarms) {
+      const opt = el('option', '', s.name + (s.closed ? ' (closed)' : ''))
+      opt.value = s.swarmId
+      if (s.swarmId === swarm.swarmId) opt.selected = true
+      picker.append(opt)
+    }
+    picker.onchange = () => {
+      state.selectedSwarm = picker.value
+      // A draft (and its DM target) belongs to the swarm it was written for.
+      // Switching swarms must not carry it over to a different swarm.
+      if (state.swarmDraftSwarm !== picker.value) {
+        state.swarmDraft = ''
+        state.swarmDmTarget = ''
+        state.swarmDraftSwarm = picker.value
+      }
+      render()
+    }
+    host.append(picker)
+  }
+
+  // Members
+  const members = el('div', 'swarm-members')
+  for (const mem of swarm.members) {
+    const card = el('div', 'swarm-member')
+    card.append(el('span', 'swarm-member-name', mem.name))
+    if (mem.role) card.append(el('span', 'swarm-member-role', mem.role))
+    const badge = el('span', 'provider-badge')
+    badge.dataset.provider = mem.provider
+    badge.textContent = mem.provider || '?'
+    card.append(badge)
+    if (!mem.resumable) {
+      card.append(el('span', 'swarm-flag', 'no resume — fresh context each turn'))
+    }
+    const actions = el('span', 'swarm-member-actions')
+    const dmBtn = button('DM', 'ghost small', () => {
+      state.swarmDmTarget = mem.name
+      state.swarmFocusComposer = true
+      render()
+    })
+    dmBtn.title = 'Send a direct message to ' + mem.name + ' (this wakes them)'
+    actions.append(dmBtn)
+    card.append(actions)
+    members.append(card)
+  }
+  host.append(members)
+
+  renderSwarmComposer(swarm)
+
+  // Board
+  const board = el('div', 'swarm-board')
+  board.append(el('h3', 'swarm-h', 'Board'))
+  if (!swarm.board.length) {
+    board.append(el('div', 'swarm-empty', 'Nothing on the board yet.'))
+  }
+  for (const post of swarm.board.slice().reverse()) {
+    const line = el('div', 'swarm-post' + (post.kind === 'system' ? ' system' : ''))
+    const head = el('div', 'swarm-post-head')
+    head.append(el('span', 'swarm-post-author', post.author))
+    head.append(el('span', 'swarm-post-time', shortTime(post.at)))
+    line.append(head)
+    line.append(el('div', 'swarm-post-text', post.text))
+    board.append(line)
+  }
+  host.append(board)
+
+  // DMs addressed to the director. Held (awaiting approval) and refused
+  // messages must not show up as delivered.
+  const inbox = swarm.dms.filter(d => d.to === 'director' && !d.held && !d.refused)
+  const dms = el('div', 'swarm-dms')
+  dms.append(el('h3', 'swarm-h', 'Messages for you'))
+  if (!inbox.length) {
+    dms.append(el('div', 'swarm-empty', 'No messages addressed to you.'))
+  }
+  for (const msg of inbox.slice().reverse()) {
+    const line = el('div', 'swarm-post')
+    const head = el('div', 'swarm-post-head')
+    head.append(el('span', 'swarm-post-author', msg.from))
+    head.append(el('span', 'swarm-post-time', shortTime(msg.at)))
+    line.append(head)
+    line.append(el('div', 'swarm-post-text', msg.text))
+    dms.append(line)
+  }
+  host.append(dms)
+}
+
+async function submitSwarmMessage(swarm) {
+  const text = String(state.swarmDraft || '').trim()
+  if (!text || !swarm || swarm.closed) return
+  const target = state.swarmDmTarget
+  const payload = target
+    ? { action: 'swarm_dm', swarm_id: swarm.swarmId, to: target, text }
+    : { action: 'swarm_board_post', swarm_id: swarm.swarmId, text }
+  try {
+    const res = await postAction(payload)
+    if (!res || res.ok === false || res.error) {
+      throw new Error((res && res.error) || 'the action failed')
+    }
+    // Clear the draft only after it was accepted, so a failed send keeps it.
+    state.swarmDraft = ''
+    state.swarmDmTarget = ''
+    state.swarmDraftSwarm = swarm.swarmId
+    if (state.swarmInput) state.swarmInput.value = ''
+    const summary = res.data && res.data.summary
+    if (summary) toast(summary, 'good')
+  } catch (err) {
+    toast((err && err.message) || 'the action failed', 'bad')
+  }
+  render()
+}
+
 function render() {
-  const c = { running: 0, queued: 0, waiting_approval: 0, completed: 0, failed: 0, stopped: 0 }
+  const c = { running: 0, queued: 0, waiting_approval: 0, live: 0, completed: 0, failed: 0, stopped: 0 }
   for (const s of state.sessions) c[s.status] = (c[s.status] || 0) + 1
-  const active = c.running + c.queued + c.waiting_approval
+  const active = c.running + c.queued + c.waiting_approval + c.live
   const pending = state.approvals.filter(a => a.status === 'pending').length
 
   renderTelemetry(c, pending)
@@ -1247,6 +1486,17 @@ function render() {
   syncList(rows)
   renderDecisionsHistory()
 
+  const swarmTab = state.tab === 'swarm'
+  const swarmPanel = $('#swarm-panel')
+  if (swarmPanel) swarmPanel.classList.toggle('hidden', !swarmTab)
+  const list = $('#list')
+  if (list) list.classList.toggle('hidden', swarmTab)
+  const filters = $('.filters')
+  if (filters) filters.classList.toggle('hidden', swarmTab)
+  if (swarmTab) renderSwarmPanel()
+  const nSwarm = $('#n-swarm')
+  if (nSwarm) setText(nSwarm, state.swarms.length || '')
+
   const error = $('#error')
   const shownError = state.actionError || state.error
   if (shownError) {
@@ -1263,14 +1513,16 @@ function render() {
 
   const empty = $('#empty')
   const msg = state.tab === 'approvals' ? 'No approvals waiting.'
-    : state.tab === 'recent' ? 'Nothing recent yet.' : 'No active agents right now.'
+    : state.tab === 'recent' ? 'Nothing recent yet.'
+    : state.tab === 'swarm' ? 'No swarms yet.'
+    : 'No active agents right now.'
   setText(
     empty,
     state.query || state.providerFilter !== 'all'
       ? 'No sessions match the current filter.'
       : msg,
   )
-  empty.classList.toggle('hidden', rows.length > 0)
+  empty.classList.toggle('hidden', rows.length > 0 || state.tab === 'swarm')
   if (state.selectedId && !rows.some(s => s.id === state.selectedId)) {
     state.selectedId = null
   }
@@ -1303,6 +1555,7 @@ async function pollOnce() {
     state.activeSlots = data.activeSlots ?? 0
     state.maxConcurrent = data.maxConcurrent ?? 16
     state.providers = Array.isArray(data.providers) ? data.providers : state.providers
+    state.swarms = Array.isArray(data.swarms) ? data.swarms : state.swarms
     state.update = data.update || null
     state.version = data.version || state.version
     state.connected = true
@@ -1421,8 +1674,9 @@ window.addEventListener('keydown', ev => {
   else if (ev.key === '1') { state.tab = 'active'; render() }
   else if (ev.key === '2') { state.tab = 'approvals'; render() }
   else if (ev.key === '3') { state.tab = 'recent'; render() }
+  else if (ev.key === '4') { state.tab = 'swarm'; render() }
   else if (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight' || ev.key === 'Home' || ev.key === 'End') {
-    const tabs = ['active', 'approvals', 'recent']
+    const tabs = ['active', 'approvals', 'recent', 'swarm']
     const idx = tabs.indexOf(state.tab)
     let next = idx
     if (ev.key === 'Home') next = 0

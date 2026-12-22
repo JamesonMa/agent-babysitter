@@ -179,7 +179,7 @@ TOOLS: list[dict[str, Any]] = [
                 "provider": {"type": "string", "description": PROVIDER_DESC},
                 "status": {
                     "type": "string",
-                    "enum": ["queued", "running", "waiting_approval", "completed", "failed", "stopped"],
+                    "enum": ["queued", "running", "waiting_approval", "live", "completed", "failed", "stopped"],
                 },
                 "limit": {"type": "integer", "default": 100},
             },
@@ -312,7 +312,7 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "model_policy": {
                     "type": "object",
-                    "description": "Routing policy overrides: auto_route, default_tier, frontier_delegate, frontier_model (optional delegated-frontier override; defaults to the backend's own frontier model, e.g. MiniMax MiniMax-M4, Anthropic claude-fable-5-2, OpenAI gpt-6.2-astra), deepseek_model, minimax_model, catalog.",
+                    "description": "Routing policy overrides: auto_route, default_tier, frontier_delegate, frontier_model (optional delegated-frontier override; defaults to the backend's own frontier model, e.g. MiniMax MiniMax-M4, Anthropic claude-fable-5-2, OpenAI gpt-6.3-astra), deepseek_model, minimax_model, catalog.",
                 },
                 "notify_webhook_url": {"type": "string"},
                 "custom_providers": {
@@ -325,6 +325,8 @@ TOOLS: list[dict[str, Any]] = [
                 "update_auto_check": {"type": "boolean", "description": "Check GitHub for updates on daemon start."},
                 "update_check_interval": {"type": "integer", "description": "Minimum seconds between background update checks (default 86400)."},
                 "max_turns": {"type": "integer", "description": "Optional per-session turn cap guardrail (0 = unlimited)."},
+                "swarm_turn_budget": {"type": "integer", "description": "Total wake-ups allowed across one swarm before it closes (default 40)."},
+                "swarm_idle_timeout": {"type": "integer", "description": "Seconds a swarm may stay quiet before the daemon closes it (default 1800)."},
                 "director_defaults": {
                     "type": "object",
                     "description": "Per-director defaults, e.g. {\"claude\": {\"tier\": \"cheap\", \"cwd\": \"C:/repo\", \"max_concurrent\": 4, \"default_mode\": \"edits\"}}. Pass null for a director to clear.",
@@ -361,7 +363,7 @@ TOOLS: list[dict[str, Any]] = [
             "action='resolve' returns the model chosen for a provider+tier (DeepSeek -> "
             "deepseek-flash, MiniMax -> MiniMax-M3.1-Flash; frontier work stays with the director, "
             "or uses the backend's own frontier model when frontier_delegate is enabled — "
-            "MiniMax-M4, claude-fable-5-2, gpt-6.2-astra, deepseek-v4-pro, ...); "
+            "MiniMax-M4, claude-fable-5-2, gpt-6.3-astra, deepseek-v4-pro, ...); "
             "action='policy' shows the active policy."
         ),
         "inputSchema": {
@@ -372,6 +374,57 @@ TOOLS: list[dict[str, Any]] = [
                 "tier": {"type": "string", "enum": TIER_ENUM},
                 "model": {"type": "string", "description": "Explicit model override to explain."},
             },
+        },
+    },
+    {
+        "name": "babysitter_swarm",
+        "description": (
+            "Swarm mode: a group of workers that talk to each other. action='create' spawns "
+            "named members (provider, prompt, role) into a shared swarm with a board and "
+            "1-to-1 messaging; returns immediately with the swarm id and session ids. "
+            "action='board' reads the shared board, 'inbox' reads messages addressed to the "
+            "director, 'dm' messages a member (which wakes it for another turn), 'post' adds a "
+            "board note, 'status' shows members and remaining turn budget, 'list' shows your "
+            "swarms, 'stop' closes a swarm. Members keep talking in the background — check the "
+            "board later instead of waiting."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "scope": {"type": "string", "enum": ["mine", "all"], "description": "Director scope: 'mine' (default) only swarms owned by this director (BABYSITTER_DIRECTOR); 'all' shows every director's swarms."},
+                "action": {
+                    "type": "string",
+                    "enum": ["create", "list", "status", "board", "inbox", "dm", "post", "stop"],
+                    "default": "list",
+                },
+                "swarm_id": {"type": "string", "description": "Which swarm. Required for every action except 'create' and 'list'."},
+                "name": {"type": "string", "description": "Swarm name (action='create')."},
+                "members": {
+                    "type": "array",
+                    "description": "Swarm members (action='create'). Each needs a name, a provider and a prompt.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string", "description": "Short handle peers use to address this member (e.g. 'reviewer')."},
+                            "provider": {"type": "string", "description": PROVIDER_DESC},
+                            "prompt": {"type": "string", "description": "This member's task."},
+                            "role": {"type": "string", "description": "What this member does (e.g. 'researcher'). Shown to its peers."},
+                            "cwd": {"type": "string"},
+                            "model": {"type": "string"},
+                            "effort": {"type": "string"},
+                            "tier": {"type": "string", "enum": TIER_ENUM},
+                            "mode": {"type": "string", "enum": MODE_ENUM},
+                        },
+                        "required": ["name", "provider", "prompt"],
+                    },
+                },
+                "to": {"type": "string", "description": "Member name to message (action='dm')."},
+                "text": {"type": "string", "description": "Message text (action='dm' and action='post')."},
+                "limit": {"type": "integer", "default": 50, "description": "How many posts or messages to return."},
+                "ack": {"type": "boolean", "default": False, "description": "Mark the director's messages as read (action='inbox')."},
+                "turn_budget": {"type": "integer", "description": "Total wake-ups allowed across the swarm (action='create')."},
+            },
+            "required": ["action"],
         },
     },
     {
@@ -450,6 +503,8 @@ class DaemonClient:
                         self._opened_key = key
                     return
                 except (urllib.error.URLError, OSError, KeyError, ValueError):
+                    # The daemon is gone. Forget the cached handle so the next
+                    # attempt really reconnects instead of trusting a stale file.
                     self.opened = False
                     self._opened_key = None
             # Start at most one daemon per ensure() call: a second process may
@@ -459,7 +514,10 @@ class DaemonClient:
                 self._start()
                 started = True
             time.sleep(0.25)
-        raise RuntimeError("the babysitter daemon did not come up")
+        raise RuntimeError(
+            "the babysitter daemon did not come up. If it was killed, its "
+            "state/daemon.json may be stale; delete it and retry."
+        )
 
     def _start(self) -> None:
         state = _state_dir()
@@ -491,14 +549,33 @@ class DaemonClient:
             timeout = 330.0
         elif tool == "babysitter_providers" and bool(args.get("probe", False)):
             timeout = 150.0
-        result = self._post(
+        try:
+            result = self._rpc(tool, args, timeout)
+        except (urllib.error.URLError, OSError) as exc:
+            # The daemon disappeared between ensure() and the call. The usual
+            # cause is a daemon that was killed without cleaning up, leaving a
+            # stale daemon.json that ensure() took at face value. Drop the
+            # cached handle, start a fresh daemon, and try once more.
+            self.opened = False
+            self._opened_key = None
+            try:
+                self.ensure()
+                result = self._rpc(tool, args, timeout)
+            except Exception:
+                raise RuntimeError(
+                    f"the babysitter daemon is not reachable ({exc}). "
+                    "It was restarted; please retry the call."
+                ) from exc
+        if not result.get("ok"):
+            raise RuntimeError(str(result.get("error") or "the daemon call failed"))
+        return result.get("data") or {}
+
+    def _rpc(self, tool: str, args: dict[str, Any], timeout: float) -> dict[str, Any]:
+        return self._post(
             "/rpc",
             {"tool": tool, "args": args, "director": self.director},
             timeout=timeout,
         )
-        if not result.get("ok"):
-            raise RuntimeError(str(result.get("error") or "the daemon call failed"))
-        return result.get("data") or {}
 
     def close(self) -> None:
         if not self.opened:

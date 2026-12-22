@@ -237,8 +237,11 @@ class Daemon:
             pass
 
     def _has_active_sessions(self) -> bool:
+        # `live` counts: a swarm member is idle but resumable, and its peers
+        # must still be able to reach it. Without this the daemon would exit
+        # after its idle window and silently kill the swarm.
         return any(
-            str(s.get("status")) in ("queued", "running", "waiting_approval")
+            str(s.get("status")) in ("queued", "running", "waiting_approval", "live")
             for s in self.manager.sessions.values()
         )
 
@@ -252,10 +255,26 @@ class Daemon:
     def _watch_idle(self) -> None:
         while True:
             time.sleep(5)
+            self._sweep_idle_swarms()
             if self._should_exit_idle():
                 break
         self._cleanup()
         os._exit(0)
+
+    def _sweep_idle_swarms(self) -> None:
+        """Close swarms that have gone quiet, so they cannot pin the daemon."""
+        try:
+            # On the manager's loop: the sweep stops member sessions and
+            # writes the shared state files.
+            closed = self._call(self.manager.sweep_idle_swarms(), timeout=30.0)
+        except Exception:
+            return
+        for swarm_id in closed or []:
+            print(
+                f"[babysitter-daemon] closed idle swarm {swarm_id}",
+                file=sys.stderr,
+                flush=True,
+            )
 
     # -- request handling --
 
@@ -302,6 +321,20 @@ class Daemon:
                 self._send(404, {"error": "not found"})
 
             def do_POST(self) -> None:  # noqa: N802
+                # The swarm path authenticates with a per-member swarm token,
+                # not the director's daemon token, so it is checked separately.
+                if self.path == "/swarm/call":
+                    daemon.last_activity = time.time()
+                    try:
+                        body = self._body()
+                    except Exception as exc:
+                        self._send(400, {"error": f"bad body: {exc}"})
+                        return
+                    self._send(
+                        200,
+                        daemon.swarm_call(body, self.headers.get("Authorization", "")),
+                    )
+                    return
                 if not self._authorized():
                     self._send(401, {"error": "unauthorized"})
                     return
@@ -364,6 +397,31 @@ class Daemon:
                 self.manager.call_tool(tool, args, director=director),
                 timeout=timeout,
             )
+        except Exception as exc:
+            return {"ok": False, "error": _error_text(exc)}
+        return {"ok": True, "data": data}
+
+    def swarm_call(self, body: dict[str, Any], authorization: str) -> dict[str, Any]:
+        """A worker's path into its swarm.
+
+        Authenticated with a per-member swarm token, which is a separate
+        credential space from the director's daemon token: it reaches one
+        swarm and nothing else.
+        """
+        token = ""
+        if authorization.lower().startswith("bearer "):
+            token = authorization[len("bearer "):].strip()
+        if not token:
+            return {"ok": False, "error": "a swarm token is required"}
+        action = str(body.get("action") or "")
+        args = body.get("args") if isinstance(body.get("args"), dict) else {}
+        try:
+            data = self._call(
+                self.manager.swarm_call(token, action, args),
+                timeout=60.0,
+            )
+        except PermissionError as exc:
+            return {"ok": False, "error": str(exc)}
         except Exception as exc:
             return {"ok": False, "error": _error_text(exc)}
         return {"ok": True, "data": data}

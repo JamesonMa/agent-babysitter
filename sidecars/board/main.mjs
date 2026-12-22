@@ -28,7 +28,11 @@ function resolvePython() {
 
 const PYTHON = resolvePython()
 
-const ACTIONS = new Set(['stop', 'send', 'set_mode', 'decide', 'update_apply', 'update_check'])
+const ACTIONS = new Set([
+  'stop', 'send', 'set_mode', 'decide', 'update_apply', 'update_check',
+  'swarm_list', 'swarm_status', 'swarm_board', 'swarm_inbox',
+  'swarm_board_post', 'swarm_dm', 'swarm_stop',
+])
 
 const NO_STORE = { 'Cache-Control': 'no-store' }
 

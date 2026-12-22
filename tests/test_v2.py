@@ -329,7 +329,6 @@ class ModelRoutingTests(unittest.TestCase):
         # Current Codex catalog includes these real slugs.
         self.assertIn("gpt-6.2-sol", slugs)
         self.assertIn("gpt-6.2-astra", slugs)
-        self.assertNotIn("gpt-6.3-astra", slugs)
         self.assertGreaterEqual(len(live), 10)
 
     def test_explicit_model_bypasses_rules(self) -> None:
@@ -354,7 +353,7 @@ class ModelRoutingTests(unittest.TestCase):
             self.assertEqual(decision["model"], "tiny-claude")
             self.assertEqual(decision["rule"], "catalog_anthropic_cheap")
             self.assertEqual(models.resolve_model("codex", tier="standard", env={}, home=home)["model"], "gpt-6.2-sol")
-            self.assertEqual(models.resolve_model("gemini", tier="cheap", env={}, home=home)["model"], "gemini-4-hydrogen")
+            self.assertEqual(models.resolve_model("gemini", tier="cheap", env={}, home=home)["model"], "gemini-helium")
         finally:
             _cleanup_home(home)
 
@@ -363,8 +362,8 @@ class ModelRoutingTests(unittest.TestCase):
         try:
             for alias, expected in [
                 ("haiku", "claude-haiku-5-5"),
-                ("sonnet", "claude-sonnet-5-5"),
-                ("opus", "claude-opus-5-5"),
+                ("sonnet", "claude-sonnet-5-6"),
+                ("opus", "claude-opus-5-6"),
                 ("fable", "claude-fable-5-2"),
                 ("mythos", "claude-mythos-5-2"),
             ]:
@@ -388,25 +387,26 @@ class ModelRoutingTests(unittest.TestCase):
                 self.assertEqual(det2["detected_model"], "deepseek-v4-pro")
             finally:
                 _cleanup_home(h2)
-            # Known list carries both Fable 5.2 and Mythos 5.2 real ids.
+            # Known list carries both Fable 5.2 and Mythos 5.2 real ids plus the 5.6 generation.
             known = models.DEFAULT_CATALOG and models.KNOWN_MODELS["anthropic"]
             self.assertIn("claude-fable-5-2", known)
             self.assertIn("claude-mythos-5-2", known)
             self.assertIn("claude-opus-5-5", known)
+            self.assertIn("claude-opus-5-6", known)
+            self.assertIn("claude-sonnet-5-6", known)
         finally:
             _cleanup_home(home)
 
     def test_codex_catalog_and_profile_detection(self) -> None:
         home = _make_home({})
         try:
-            # Frontier OpenAI model must be the real gpt-6.2-astra from Codex's catalog.
+            # Frontier OpenAI model is the current GPT-6.3 Astra (released Dec 11, 2026).
             dec = models.resolve_model(
                 "codex", tier="frontier", env={}, home=home,
                 policy={"frontier_delegate": True},
             )
-            self.assertEqual(dec["model"], "gpt-6.2-astra")
-            self.assertNotIn("gpt-6.3-astra", models.KNOWN_MODELS["openai"])
-            for slug in ("gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6-luna", "gpt-6-sol", "gpt-5.5"):
+            self.assertEqual(dec["model"], "gpt-6.3-astra")
+            for slug in ("gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6-luna", "gpt-6-sol", "gpt-5.5"):
                 self.assertIn(slug, models.KNOWN_MODELS["openai"])
             # Active profile model is detected from config.toml.
             h2 = _make_home({".codex/config.toml": (
@@ -809,6 +809,9 @@ class ProviderRegistryTests(unittest.TestCase):
             self.assertEqual(grok_cmd.argv[grok_cmd.argv.index("--output-format") + 1], "streaming-json")
             mimo_cmd = providers.build_command("mimo", "hi", ".")
             self.assertEqual(mimo_cmd.argv[1], "run")
+            mimo_resume = providers.build_command("mimo", "hi", ".", external_session_id="ses-1")
+            self.assertIn("--session", mimo_resume.argv)
+            self.assertEqual(mimo_resume.argv[mimo_resume.argv.index("--session") + 1], "ses-1")
             kilo_cmd = providers.build_command("kilo", "hi", ".")
             self.assertEqual(kilo_cmd.argv[1], "run")
 
@@ -867,8 +870,12 @@ class ProviderRegistryTests(unittest.TestCase):
             self.assertIn("standard", row["models"]["tiers"])
             self.assertIn("frontier", row["models"]["tiers"])
         self.assertEqual(by_name["kimi"]["models"]["tiers"]["cheap"], "kimi-k3.1-pro")
+        self.assertIn("kimi-k3.2-flash", by_name["kimi"]["models"]["known"])
         self.assertEqual(by_name["minimax"]["models"]["tiers"]["cheap"], "MiniMax-M3.1-Flash")
         self.assertIn("MiniMax-M3.1-Flash", by_name["minimax"]["models"]["known"])
+        self.assertIn("gemini-helium", by_name["gemini"]["models"]["known"])
+        self.assertNotIn("gemini-4-argon", by_name["gemini"]["models"]["known"])
+        self.assertIn("mimo-auto", by_name["mimo"]["models"]["known"])
         self.assertIn(by_name["claude"]["models"]["backend"], models.BACKENDS)
         self.assertEqual(models.models_for_backend("anthropic")["tiers"]["cheap"], "claude-haiku-5-5")
         self.assertEqual(models.models_for_backend("openai")["tiers"]["cheap"], "gpt-6-luna")
@@ -2173,7 +2180,10 @@ class InstallerTests(unittest.TestCase):
         cl = self.home / ".claude/skills/agent-babysitter"
         self.assertTrue((cl / "server/babysitter_mcp.py").is_file())
         cl_cfg = json.loads((cl / ".mcp.json").read_text(encoding="utf-8"))
-        self.assertEqual(cl_cfg["mcpServers"]["agent-babysitter"]["args"], ["${CLAUDE_PLUGIN_ROOT}/server/babysitter_mcp.py"])
+        self.assertEqual(
+            cl_cfg["mcpServers"]["agent-babysitter"]["args"],
+            ["${CLAUDE_PLUGIN_ROOT:-.}/server/babysitter_mcp.py"],
+        )
         self.assertEqual(cl_cfg["mcpServers"]["agent-babysitter"]["env"]["BABYSITTER_DIRECTOR"], "claude")
         self.assertEqual(cl_cfg["mcpServers"]["agent-babysitter"]["env"]["BABYSITTER_STATE_DIR"], shared_state_str)
 
@@ -2469,7 +2479,7 @@ class InstallerTests(unittest.TestCase):
     def test_verify_mcp_handshake(self) -> None:
         ok, msg = installer_agents.verify_mcp(self.python, str(PLUGIN_DIR / "server" / "babysitter_mcp.py"))
         self.assertTrue(ok, msg)
-        self.assertIn("16 tools", msg)
+        self.assertIn("17 tools", msg)
         ok2, msg2 = installer_agents.verify_mcp(self.python, str(self.home / "missing.py"))
         self.assertFalse(ok2)
 
@@ -2479,6 +2489,688 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("install_agents.py", sh)
         self.assertIn("install_agents.py", ps)
         self.assertIn("exit $LASTEXITCODE", ps)
+
+
+class SwarmTests(unittest.TestCase):
+    """Swarm mode: a group of workers that post to a board and DM each other."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state = Path(self.tmp.name)
+        self.work = self.state / "work"
+        self.work.mkdir()
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    async def _wait_status(self, m: SessionManager, sid: str, wanted: tuple[str, ...], timeout: float = 5.0) -> dict:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            sess = m.sessions.get(sid, {})
+            if sess.get("status") in wanted:
+                return sess
+            await asyncio.sleep(0.02)
+        raise AssertionError(f"session {sid} never reached {wanted}: {m.sessions.get(sid)}")
+
+    async def _make_swarm(self, m: SessionManager, members: int = 2) -> dict:
+        return await m.swarm_create(
+            name="test-swarm",
+            members=[
+                {
+                    "name": f"m{i}",
+                    "provider": "mock",
+                    "prompt": f"task-{i}",
+                    "role": f"role-{i}",
+                    "cwd": str(self.work),
+                }
+                for i in range(members)
+            ],
+            director="claude",
+        )
+
+    def test_create_persists_members_and_briefing(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            res = await self._make_swarm(m)
+            self.assertTrue(res["non_blocking"])
+            self.assertEqual(len(res["members"]), 2)
+
+            doc = json.loads((self.state / "swarms.json").read_text(encoding="utf-8"))
+            swarm = doc["swarms"][res["swarm_id"]]
+            self.assertEqual(sorted(swarm["members"]), ["m0", "m1"])
+            self.assertEqual(swarm["director"], "claude")
+            self.assertEqual(swarm["members"]["m0"]["role"], "role-0")
+
+            # The prompt a member receives names its peers and the CLI to use.
+            session = m.sessions[res["members"][0]["session_id"]]
+            self.assertEqual(session["swarm_id"], res["swarm_id"])
+            self.assertEqual(session["swarm_member"], "m0")
+            await m.shutdown()
+
+        asyncio.run(main())
+
+    def test_briefing_names_peers_and_the_cli(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            await self._make_swarm(m)
+            briefing = m._swarm_briefing(
+                m.swarm_store.find(list(m.swarm_store.swarms["swarms"])[0]),
+                "m0",
+                "role-0",
+                [{"name": "m1", "role": "role-1"}],
+                True,
+            )
+            self.assertIn("m1 (role-1)", briefing)
+            self.assertIn("swarm_cli.py", briefing)
+            self.assertIn("board-post", briefing)
+            await m.shutdown()
+
+        asyncio.run(main())
+
+    def test_board_post_and_read_round_trip(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            res = await self._make_swarm(m)
+            swarm_id = res["swarm_id"]
+
+            posted = m.swarm_post(swarm_id, "found it", director="claude")
+            self.assertIn("found it", posted["post"]["text"])
+
+            board = m.swarm_board(swarm_id, director="claude")
+            texts = [p["text"] for p in board["posts"]]
+            self.assertIn("found it", texts)
+            await m.shutdown()
+
+        asyncio.run(main())
+
+    def test_dm_wakes_the_target_and_board_post_does_not(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            res = await self._make_swarm(m)
+            swarm_id = res["swarm_id"]
+            target = res["members"][1]["session_id"]
+            await self._wait_status(m, target, ("live",))
+
+            before = int(m.sessions[target].get("turns", 0))
+
+            # A board post is passive: nobody wakes up. Post it the way a
+            # worker does, through the swarm call path.
+            token = m.swarm_store.token_for(swarm_id, "m0")
+            await m.swarm_call(token, "board_post", {"text": "just a note"})
+            await asyncio.sleep(0.3)
+            self.assertEqual(int(m.sessions[target].get("turns", 0)), before)
+
+            # A DM wakes the target for another turn.
+            out = await m.swarm_dm(
+                swarm_id, "m1", "please look at this", director="claude"
+            )
+            self.assertTrue(out["woken"])
+            await self._wait_status(m, target, ("live",))
+            self.assertEqual(
+                int(m.sessions[target].get("turns", 0)),
+                before + 1,
+                "a DM must start exactly one more turn",
+            )
+            await m.shutdown()
+
+        asyncio.run(main())
+
+    def test_a_member_cannot_post_as_another_member(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            res = await self._make_swarm(m)
+            swarm_id = res["swarm_id"]
+            token = m.swarm_store.token_for(swarm_id, "m0")
+
+            # Even if the payload claims another author, the token decides.
+            await m.swarm_call(
+                token, "board_post", {"text": "forged", "author": "m1", "from": "m1"}
+            )
+            board = m.swarm_board(swarm_id, director="claude")
+            authors = [p["author"] for p in board["posts"] if p["text"] == "forged"]
+            self.assertEqual(authors, ["m0"])
+            await m.shutdown()
+
+        asyncio.run(main())
+
+    def test_a_dm_cannot_restart_a_stopped_member(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            res = await self._make_swarm(m)
+            swarm_id = res["swarm_id"]
+            target = res["members"][1]["session_id"]
+            await self._wait_status(m, target, ("live",))
+            await m.stop(session_id=target, director="claude", scope="all")
+
+            out = await m.swarm_dm(swarm_id, "m1", "are you there?", director="claude")
+            self.assertFalse(out["woken"])
+            self.assertEqual(m.sessions[target]["status"], "stopped")
+            await m.shutdown()
+
+        asyncio.run(main())
+
+    def test_a_dm_to_a_busy_member_is_delivered_when_it_frees_up(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            res = await self._make_swarm(m)
+            swarm_id = res["swarm_id"]
+            target = res["members"][1]["session_id"]
+            await self._wait_status(m, target, ("live",))
+            before = int(m.sessions[target].get("turns", 0))
+
+            # The member is busy: the DM waits rather than being dropped.
+            m.sessions[target]["status"] = "running"
+            out = await m.swarm_dm(swarm_id, "m1", "when you are free", director="claude")
+            self.assertFalse(out["woken"])
+
+            # It comes back to live: the pending DM is delivered.
+            m.sessions[target]["status"] = "live"
+            await m._swarm_drain_pending(
+                m.swarm_store.get(swarm_id), m.swarm_store.get(swarm_id)["members"]["m1"]
+            )
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if int(m.sessions[target].get("turns", 0)) > before:
+                    break
+                await asyncio.sleep(0.02)
+            self.assertEqual(int(m.sessions[target].get("turns", 0)), before + 1)
+            await m.shutdown()
+
+        asyncio.run(main())
+
+    def test_a_gated_dm_is_not_readable_until_it_is_approved(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            res = await self._make_swarm(m)
+            swarm_id = res["swarm_id"]
+            target = res["members"][1]["session_id"]
+            await self._wait_status(m, target, ("live",))
+
+            await m.swarm_dm(swarm_id, "m1", "run rm -rf build now", director="claude")
+            pending = m.list_approvals(status_filter="pending", director="claude")
+            self.assertEqual(len(pending["approvals"]), 1)
+            approval = pending["approvals"][0]
+
+            # Held: the recipient cannot read it yet.
+            held = m.swarm_store.inbox(m.swarm_store.get(swarm_id), "m1")
+            self.assertEqual(held, [])
+
+            # Approving makes it readable and delivers it.
+            await m.decide_approval(approval["approval_id"], "approve", director="claude")
+            await self._wait_status(m, target, ("live",))
+            await m.shutdown()
+
+        asyncio.run(main())
+
+    def test_a_denied_dm_is_never_readable(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            res = await self._make_swarm(m)
+            swarm_id = res["swarm_id"]
+            target = res["members"][1]["session_id"]
+            await self._wait_status(m, target, ("live",))
+
+            await m.swarm_dm(swarm_id, "m1", "run rm -rf build now", director="claude")
+            pending = m.list_approvals(status_filter="pending", director="claude")
+            approval = pending["approvals"][0]
+            await m.decide_approval(approval["approval_id"], "deny", director="claude")
+
+            # Denied: it stays out of the inbox for good, and the member lives.
+            held = m.swarm_store.inbox(m.swarm_store.get(swarm_id), "m1")
+            self.assertEqual(held, [])
+            self.assertEqual(m.sessions[target]["status"], "live")
+            await m.shutdown()
+
+        asyncio.run(main())
+
+    def test_approving_a_dm_never_resumes_a_missing_swarm(self) -> None:
+        """A vanished swarm must not leave a member waiting to be restarted."""
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            res = await self._make_swarm(m)
+            swarm_id = res["swarm_id"]
+            target = res["members"][1]["session_id"]
+            await self._wait_status(m, target, ("live",))
+
+            await m.swarm_dm(swarm_id, "m1", "run rm -rf build now", director="claude")
+            pending = m.list_approvals(status_filter="pending", director="claude")
+            approval = pending["approvals"][0]
+
+            # The swarm record disappears while the message waits.
+            m.swarm_store.swarms["swarms"].pop(swarm_id, None)
+            m.swarm_store.save()
+
+            out = await m.decide_approval(
+                approval["approval_id"], "approve", director="claude"
+            )
+            self.assertFalse(out["resumed"])
+            self.assertEqual(m.sessions[target]["status"], "stopped")
+            await m.shutdown()
+
+        asyncio.run(main())
+
+    def test_scope_all_does_not_grant_cross_director_writes(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            res = await self._make_swarm(m)
+            swarm_id = res["swarm_id"]
+
+            # Another director may look, but not write.
+            listing = m.swarm_list(director="codex", scope="all")
+            self.assertEqual(listing["count"], 1)
+            with self.assertRaises(KeyError):
+                await m.swarm_dm(
+                    swarm_id, "m1", "not mine", director="codex", scope="all"
+                )
+            with self.assertRaises(KeyError):
+                m.swarm_post(swarm_id, "not mine", director="codex", scope="all")
+            with self.assertRaises(KeyError):
+                await m.swarm_stop(swarm_id, director="codex", scope="all")
+            await m.shutdown()
+
+        asyncio.run(main())
+
+    def test_worker_dm_uses_the_members_own_identity(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            res = await self._make_swarm(m)
+            swarm_id = res["swarm_id"]
+            token = m.swarm_store.token_for(swarm_id, "m0")
+            self.assertTrue(token)
+
+            out = await m.swarm_call(token, "board_post", {"text": "from m0"})
+            self.assertEqual(out["post"]["author"], "m0")
+
+            # A member cannot post as somebody else: the author comes from the token.
+            other = m.swarm_store.token_for(swarm_id, "m1")
+            self.assertNotEqual(token, other)
+            out2 = await m.swarm_call(other, "board_post", {"text": "from m1"})
+            self.assertEqual(out2["post"]["author"], "m1")
+            await m.shutdown()
+
+        asyncio.run(main())
+
+    def test_swarm_token_cannot_reach_another_swarm(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            first = await self._make_swarm(m)
+            second = await m.swarm_create(
+                name="other",
+                members=[{"name": "x", "provider": "mock", "prompt": "p", "cwd": str(self.work)}],
+                director="claude",
+            )
+            token = m.swarm_store.token_for(first["swarm_id"], "m0")
+            # The swarm is derived from the token, so a token cannot name another
+            # swarm: the write lands in its own swarm and nowhere else.
+            await m.swarm_call(token, "board_post", {"text": "only mine"})
+            own = m.swarm_board(first["swarm_id"], director="claude")
+            self.assertIn("only mine", [p["text"] for p in own["posts"]])
+            other = m.swarm_board(second["swarm_id"], director="claude")
+            self.assertNotIn("only mine", [p["text"] for p in other["posts"]])
+            await m.shutdown()
+
+        asyncio.run(main())
+
+    def test_unknown_swarm_token_is_refused(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            with self.assertRaises(PermissionError):
+                await m.swarm_call("not-a-real-token", "board_post", {"text": "x"})
+            await m.shutdown()
+
+        asyncio.run(main())
+
+    def test_risky_dm_pauses_for_approval_instead_of_running(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            res = await self._make_swarm(m)
+            swarm_id = res["swarm_id"]
+            target = res["members"][1]["session_id"]
+            await self._wait_status(m, target, ("live",))
+
+            out = await m.swarm_dm(
+                swarm_id, "m1", "now run rm -rf build", director="claude"
+            )
+            self.assertFalse(out["woken"])
+            session = m.sessions[target]
+            self.assertEqual(session["status"], "waiting_approval")
+            self.assertTrue(session["pending_approval_id"])
+
+            pending = m.list_approvals(status_filter="pending", director="claude")
+            self.assertEqual(len(pending["approvals"]), 1)
+            approval = pending["approvals"][0]
+            self.assertEqual(approval["action_type"], "swarm_dm")
+
+            # Denying it must not kill the member: it goes back to live.
+            await m.decide_approval(approval["approval_id"], "deny", director="claude")
+            self.assertEqual(m.sessions[target]["status"], "live")
+            await m.shutdown()
+
+        asyncio.run(main())
+
+    def test_approving_a_gated_dm_resumes_the_member(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            res = await self._make_swarm(m)
+            swarm_id = res["swarm_id"]
+            target = res["members"][1]["session_id"]
+            await self._wait_status(m, target, ("live",))
+
+            await m.swarm_dm(swarm_id, "m1", "please rm -rf the build dir", director="claude")
+            pending = m.list_approvals(status_filter="pending", director="claude")
+            approval = pending["approvals"][0]
+            await m.decide_approval(approval["approval_id"], "approve", director="claude")
+            await self._wait_status(m, target, ("live",))
+            self.assertGreater(int(m.sessions[target].get("turns", 0)), 0)
+            await m.shutdown()
+
+        asyncio.run(main())
+
+    def test_turn_budget_closes_the_swarm(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            res = await m.swarm_create(
+                name="tiny",
+                members=[{"name": "m0", "provider": "mock", "prompt": "p", "cwd": str(self.work)}],
+                director="claude",
+                turn_budget=1,
+            )
+            swarm_id = res["swarm_id"]
+            target = res["members"][0]["session_id"]
+            await self._wait_status(m, target, ("live",))
+
+            first = await m.swarm_dm(swarm_id, "m0", "one", director="claude")
+            self.assertTrue(first["woken"])
+            await self._wait_status(m, target, ("live",))
+
+            second = await m.swarm_dm(swarm_id, "m0", "two", director="claude")
+            self.assertFalse(second["woken"])
+            swarm = m.swarm_store.get(swarm_id)
+            self.assertTrue(swarm["closed"])
+            await m.shutdown()
+
+        asyncio.run(main())
+
+    def test_director_scoping_hides_other_directors_swarms(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            await self._make_swarm(m)
+            mine = m.swarm_list(director="claude")
+            self.assertEqual(mine["count"], 1)
+            theirs = m.swarm_list(director="codex")
+            self.assertEqual(theirs["count"], 0)
+            every = m.swarm_list(director="codex", scope="all")
+            self.assertEqual(every["count"], 1)
+            await m.shutdown()
+
+        asyncio.run(main())
+
+    def test_worker_can_dm_the_director(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            res = await self._make_swarm(m)
+            token = m.swarm_store.token_for(res["swarm_id"], "m0")
+            out = await m.swarm_call(token, "dm_send", {"to": "director", "text": "need a human"})
+            self.assertTrue(out["ok"])
+            inbox = m.swarm_inbox(res["swarm_id"], director="claude")
+            self.assertEqual(inbox["count"], 1)
+            self.assertEqual(inbox["messages"][0]["text"], "need a human")
+            await m.shutdown()
+
+        asyncio.run(main())
+
+    def test_swarm_member_goes_live_not_completed(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            res = await self._make_swarm(m)
+            sid = res["members"][0]["session_id"]
+            sess = await self._wait_status(m, sid, ("live",))
+            self.assertEqual(sess["status"], "live")
+            self.assertIsNone(sess["finished_at"])
+            # A live member is not a completion, so it must not flood the inbox.
+            self.assertEqual(m.inbox()["count"], 0)
+            await m.shutdown()
+
+        asyncio.run(main())
+
+    def test_idle_swarm_is_swept_and_its_members_retired(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            res = await self._make_swarm(m)
+            sid = res["members"][0]["session_id"]
+            await self._wait_status(m, sid, ("live",))
+            await m.update_config(swarm_idle_timeout=1)
+            # Backdate the swarm so it looks quiet past the timeout.
+            m.swarm_store.get(res["swarm_id"])["last_activity"] = "2000-01-01T00:00:00+00:00"
+            closed = await m.sweep_idle_swarms()
+            self.assertIn(res["swarm_id"], closed)
+            self.assertEqual(m.sessions[sid]["status"], "stopped")
+            await m.shutdown()
+
+        asyncio.run(main())
+
+    def test_stop_closes_the_swarm_and_stops_members(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            res = await self._make_swarm(m)
+            sid = res["members"][0]["session_id"]
+            await self._wait_status(m, sid, ("live",))
+            out = await m.swarm_stop(res["swarm_id"], director="claude")
+            self.assertIn(sid, out["stopped"])
+            self.assertTrue(m.swarm_store.get(res["swarm_id"])["closed"])
+            await m.shutdown()
+
+        asyncio.run(main())
+
+    def test_worker_cannot_read_another_members_token(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            res = await self._make_swarm(m)
+            token = m.swarm_store.token_for(res["swarm_id"], "m0")
+            # The token file is separate from the board data the board reads.
+            board_doc = json.loads((self.state / "swarms.json").read_text(encoding="utf-8"))
+            self.assertNotIn(token, json.dumps(board_doc))
+            await m.shutdown()
+
+        asyncio.run(main())
+
+    def test_providers_report_resume_support(self) -> None:
+        self.assertTrue(providers.supports_resume("claude"))
+        self.assertTrue(providers.supports_resume("codex"))
+        self.assertTrue(providers.supports_resume("mimo"))
+        self.assertFalse(providers.supports_resume("kilo"))
+        self.assertFalse(providers.supports_resume("nope-not-a-provider"))
+
+    def test_roster_and_tokens_exist_before_any_worker_starts(self) -> None:
+        """A member whose first turn begins early must still find its peers.
+
+        The roster and every token are registered before the first worker is
+        spawned, so a DM to a peer that has not started yet still resolves.
+        """
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            res = await m.swarm_create(
+                name="ordering",
+                members=[
+                    {"name": "a", "provider": "mock", "prompt": "p", "cwd": str(self.work)},
+                    {"name": "b", "provider": "mock", "prompt": "p", "cwd": str(self.work)},
+                ],
+                director="claude",
+            )
+            swarm = m.swarm_store.get(res["swarm_id"])
+            # Both members are on the roster, and both have a token, even
+            # though their sessions were spawned one after the other.
+            self.assertEqual(sorted(swarm["members"]), ["a", "b"])
+            for name in ("a", "b"):
+                self.assertTrue(m.swarm_store.token_for(res["swarm_id"], name))
+            # The session a member runs is tagged, so its process gets a token.
+            for member in swarm["members"].values():
+                session = m.sessions[member["session_id"]]
+                self.assertEqual(session["swarm_id"], res["swarm_id"])
+                self.assertEqual(session["swarm_member"], member["name"])
+                self.assertTrue(m._swarm_env_for(session))
+            await m.shutdown()
+
+        asyncio.run(main())
+
+    def test_idle_sweep_skips_a_swarm_with_an_active_turn(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            res = await self._make_swarm(m)
+            sid = res["members"][0]["session_id"]
+            await self._wait_status(m, sid, ("live",))
+            await m.update_config(swarm_idle_timeout=1)
+            swarm = m.swarm_store.get(res["swarm_id"])
+            swarm["last_activity"] = "2000-01-01T00:00:00+00:00"
+            # A long-running turn is activity even if last_activity is stale.
+            m.sessions[sid]["status"] = "running"
+            closed = await m.sweep_idle_swarms()
+            self.assertNotIn(res["swarm_id"], closed)
+            self.assertFalse(swarm["closed"])
+            m.sessions[sid]["status"] = "live"
+            await m.shutdown()
+
+        asyncio.run(main())
+
+    def test_closed_swarm_rejects_post_and_dm(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            res = await self._make_swarm(m)
+            swarm_id = res["swarm_id"]
+            await self._wait_status(m, res["members"][1]["session_id"], ("live",))
+            await m.swarm_stop(swarm_id, director="claude")
+            with self.assertRaises(ValueError):
+                m.swarm_post(swarm_id, "too late", director="claude")
+            with self.assertRaises(ValueError):
+                await m.swarm_dm(swarm_id, "m1", "too late", director="claude")
+            await m.shutdown()
+
+        asyncio.run(main())
+
+    def test_trusted_panel_dm_is_not_gated(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            res = await self._make_swarm(m)
+            swarm_id = res["swarm_id"]
+            target = res["members"][1]["session_id"]
+            await self._wait_status(m, target, ("live",))
+            out = await m.swarm_dm(
+                swarm_id, "m1", "run rm -rf build now", trusted=True
+            )
+            self.assertTrue(out["woken"])
+            self.assertEqual(
+                m.list_approvals(status_filter="pending", director="claude")["count"], 0
+            )
+            await self._wait_status(m, target, ("live",))
+            await m.shutdown()
+
+        asyncio.run(main())
+
+    def test_denying_a_gated_dm_drains_other_pending_messages(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            res = await self._make_swarm(m)
+            swarm_id = res["swarm_id"]
+            target = res["members"][1]["session_id"]
+            await self._wait_status(m, target, ("live",))
+            before = int(m.sessions[target].get("turns", 0))
+
+            await m.swarm_dm(swarm_id, "m1", "run rm -rf build now", director="claude")
+            # The member is paused on approval, so this one queues behind it.
+            await m.swarm_dm(swarm_id, "m1", "status?", director="claude")
+            pending = m.list_approvals(status_filter="pending", director="claude")
+            self.assertEqual(len(pending["approvals"]), 1)
+            await m.decide_approval(
+                pending["approvals"][0]["approval_id"], "deny", director="claude"
+            )
+            await self._wait_status(m, target, ("live",))
+            self.assertGreater(int(m.sessions[target].get("turns", 0)), before)
+            inbox = m.swarm_store.inbox(m.swarm_store.get(swarm_id), "m1")
+            texts = [msg["text"] for msg in inbox]
+            self.assertIn("status?", texts)
+            self.assertNotIn("run rm -rf build now", texts)
+            await m.shutdown()
+
+        asyncio.run(main())
+
+    def test_swarm_list_normalizes_director(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            await self._make_swarm(m)
+            self.assertEqual(m.swarm_list(director="Claude")["count"], 1)
+            await m.shutdown()
+
+        asyncio.run(main())
+
+    def test_failed_creation_revokes_minted_tokens(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            real_spawn = m.spawn
+            calls = {"n": 0}
+
+            async def flaky_spawn(*args, **kwargs):
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise RuntimeError("boom")
+                return await real_spawn(*args, **kwargs)
+
+            m.spawn = flaky_spawn  # type: ignore[method-assign]
+            with self.assertRaises(RuntimeError):
+                await self._make_swarm(m)
+            self.assertEqual(m.swarm_store.tokens, {})
+            swarm = list(m.swarm_store.swarms["swarms"].values())[0]
+            self.assertTrue(swarm["closed"])
+            sid = swarm["members"]["m0"]["session_id"]
+            self.assertEqual(m.sessions[sid]["status"], "stopped")
+            await m.shutdown()
+
+        asyncio.run(main())
+
+
+class McpConfigScopeTests(unittest.TestCase):
+    """The root .mcp.json is read in two scopes: plugin and project.
+
+    `${CLAUDE_PLUGIN_ROOT}` is only defined in plugin scope. In project scope
+    (the repo checkout) it expands to nothing, so a bare `${CLAUDE_PLUGIN_ROOT}`
+    hands Python a literal path and the server dies with CONNECTION_CLOSED.
+    The `${VAR:-default}` form keeps both scopes launchable.
+    """
+
+    ROOT_MCP = (PLUGIN_DIR / ".mcp.json").read_text(encoding="utf-8")
+
+    def _args(self, raw: str) -> list:
+        data = json.loads(raw)
+        return list(data["mcpServers"]["agent-babysitter"]["args"])
+
+    def test_root_mcp_json_uses_a_defaulted_plugin_root(self) -> None:
+        for arg in self._args(self.ROOT_MCP):
+            self.assertNotIn(
+                "${CLAUDE_PLUGIN_ROOT}",
+                arg,
+                "a bare ${CLAUDE_PLUGIN_ROOT} breaks the project scope",
+            )
+            if "CLAUDE_PLUGIN_ROOT" in arg:
+                self.assertIn("${CLAUDE_PLUGIN_ROOT:-", arg)
+
+    def test_root_mcp_json_resolves_in_both_scopes(self) -> None:
+        for arg in self._args(self.ROOT_MCP):
+            # Project scope: the variable is unset, so the default carries the path.
+            expanded = arg.replace("${CLAUDE_PLUGIN_ROOT:-.}", ".")
+            self.assertTrue(expanded.endswith("server/babysitter_mcp.py"))
+            self.assertTrue((PLUGIN_DIR / expanded.lstrip("./")).is_file())
+
+    def test_installer_writes_the_same_defaulted_path(self) -> None:
+        entry = installer_agents._mcp_entry("python", "${CLAUDE_PLUGIN_ROOT:-.}/server/babysitter_mcp.py")
+        self.assertIn("${CLAUDE_PLUGIN_ROOT:-", entry["args"][0])
+
+    def test_installed_claude_plugin_config_is_scope_safe(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="baby-mcpscope-") as tmp:
+            path = Path(tmp) / ".mcp.json"
+            installer_agents._write_claude_plugin_config(path, sys.executable, False)
+            args = self._args(path.read_text(encoding="utf-8"))
+            for arg in args:
+                self.assertNotIn("${CLAUDE_PLUGIN_ROOT}", arg)
+                self.assertIn("${CLAUDE_PLUGIN_ROOT:-", arg)
 
 
 class BoardAssetTests(unittest.TestCase):
@@ -2544,7 +3236,7 @@ class BoardAssetTests(unittest.TestCase):
             self.assertGreaterEqual(self._contrast(tokens["ab-fg"], tokens["ab-bg"]), 4.5, f"{name} fg/bg")
             self.assertGreaterEqual(self._contrast(tokens["ab-muted"], tokens["ab-surface"]), 4.5, f"{name} muted/surface")
             self.assertGreaterEqual(self._contrast(tokens["ab-muted"], tokens["ab-bg"]), 4.5, f"{name} muted/bg")
-            for status in ("accent", "success", "warning", "danger", "purple"):
+            for status in ("accent", "success", "warning", "danger", "purple", "live"):
                 self.assertGreaterEqual(
                     self._contrast(tokens[f"ab-{status}"], tokens["ab-surface"]), 4.5, f"{name} {status}/surface"
                 )
@@ -2584,7 +3276,7 @@ class BoardAssetTests(unittest.TestCase):
         # border/background at rest; hover never introduces the only color rule.
         self.assertRegex(self.CSS, r"\.row\s*\{[^}]*background:\s*var\(--ab-surface\)")
         self.assertRegex(self.CSS, r"\.row\s*\{[^}]*color:\s*var\(--ab-fg\)")
-        for status in ("running", "queued", "waiting_approval", "completed", "failed", "stopped"):
+        for status in ("running", "queued", "waiting_approval", "live", "completed", "failed", "stopped"):
             self.assertIn(f'.row[data-status="{status}"]', self.CSS)
         self.assertIn(":focus-visible", self.CSS)
         self.assertIn("prefers-reduced-motion", self.CSS)
@@ -2628,6 +3320,83 @@ class BoardAssetTests(unittest.TestCase):
         self.assertIn("update_apply", main_js)
         self.assertIn("update_check", main_js)
         self.assertIn("'update'", main_js)
+
+    def test_swarm_tab_is_wired_through_the_board(self) -> None:
+        # The Swarm tab needs markup, a render path, and daemon actions.
+        self.assertIn("tab-swarm", self.HTML)
+        self.assertIn("swarm-panel", self.HTML)
+        self.assertIn("n-swarm", self.HTML)
+        self.assertIn("renderSwarmPanel", self.JS)
+        self.assertIn("swarm_board_post", self.JS)
+        self.assertIn("swarm_dm", self.JS)
+        self.assertIn("swarms", self.STATE_JS)
+        # Held/refused DMs must stay out of the director's message list, and
+        # live swarm members count as active.
+        self.assertIn("!d.held && !d.refused", self.JS)
+        self.assertIn("c.running + c.queued + c.waiting_approval + c.live", self.JS)
+        main_js = (PLUGIN_DIR / "sidecars" / "board" / "main.mjs").read_text(encoding="utf-8")
+        for action in ("swarm_board_post", "swarm_dm", "swarm_stop", "swarm_board"):
+            self.assertIn(action, main_js)
+
+    def test_swarm_styles_use_the_namespaced_token_namespace(self) -> None:
+        # Every custom property the swarm panel uses must be --ab-* prefixed,
+        # or the host page's inline tokens would override it.
+        block = re.search(r"/\* --- Swarm panel --- \*/(.*)$", self.CSS, re.S)
+        self.assertIsNotNone(block)
+        for name in re.findall(r"var\((--[a-z0-9-]+)", block.group(1)):
+            self.assertTrue(name.startswith("--ab-"), f"swarm CSS uses non-namespaced {name}")
+
+    def test_swarm_composer_survives_a_poll(self) -> None:
+        """The board polls every two seconds; that must not steal the caret.
+
+        The composer therefore lives beside the rebuilt body, not inside it,
+        and the render path only patches it.
+        """
+        html = self.HTML
+        self.assertIn('id="swarm-body"', html)
+        self.assertIn('id="swarm-composer"', html)
+        # The composer is a sibling of the rebuilt body.
+        composer_pos = html.index('id="swarm-composer"')
+        body_pos = html.index('id="swarm-body"')
+        self.assertNotEqual(composer_pos, body_pos)
+        self.assertNotIn('id="swarm-composer"', html[body_pos:composer_pos])
+
+        # The render path rebuilds the body, and patches the composer.
+        self.assertIn("const host = $('#swarm-body')", self.JS)
+        self.assertIn("function renderSwarmComposer(", self.JS)
+        # The composer host is only emptied when it is first created.
+        composer = re.search(
+            r"function renderSwarmComposer\(swarm\) \{.*?\n\}", self.JS, re.S
+        )
+        self.assertIsNotNone(composer)
+        body = composer.group(0)
+        self.assertIn("if (!state.swarmInput) {", body)
+        self.assertIn("host.textContent = ''", body)
+        # The textContent reset must be inside the create-once branch.
+        reset_at = body.index("host.textContent = ''")
+        create_at = body.index("if (!state.swarmInput) {")
+        self.assertLess(create_at, reset_at)
+        # And the composer is never cleared once it exists.
+        self.assertEqual(body.count("host.textContent = ''"), 1)
+
+    def test_swarm_draft_is_bound_to_its_swarm(self) -> None:
+        """A draft must never be sent to a different swarm."""
+        self.assertIn("swarmDraftSwarm", self.JS)
+        # Switching swarms clears the draft and its DM target.
+        self.assertRegex(
+            self.JS,
+            re.compile(
+                r"state\.swarmDraftSwarm !== picker\.value.*?state\.swarmDraft = ''",
+                re.S,
+            ),
+        )
+        # A failed send keeps the draft.
+        send = re.search(r"async function submitSwarmMessage\(swarm\) \{.*?\n\}", self.JS, re.S)
+        self.assertIsNotNone(send)
+        body = send.group(0)
+        clear_at = body.index("state.swarmDraft = ''")
+        post_at = body.index("await postAction(payload)")
+        self.assertLess(post_at, clear_at, "the draft must be cleared only after a successful send")
 
 
 if __name__ == "__main__":

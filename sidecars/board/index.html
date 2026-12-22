@@ -101,6 +101,9 @@
     <button class="tab" role="tab" id="tab-recent" data-tab="recent" aria-controls="list" aria-selected="false" type="button">
       Recent<span class="n" id="n-recent"></span>
     </button>
+    <button class="tab" role="tab" id="tab-swarm" data-tab="swarm" aria-controls="list" aria-selected="false" type="button">
+      Swarm<span class="n" id="n-swarm"></span>
+    </button>
   </nav>
 
   <div class="filters">
@@ -116,6 +119,10 @@
   </div>
 
   <main class="rows" id="list" role="tabpanel" aria-labelledby="tab-active"></main>
+  <section class="swarm-panel hidden" id="swarm-panel" role="tabpanel" aria-labelledby="tab-swarm">
+    <div id="swarm-body"></div>
+    <div id="swarm-composer"></div>
+  </section>
   <div class="empty hidden" id="empty"></div>
 
   <section class="decisions-wrap hidden" id="decisions-wrap"></section>

@@ -31,7 +31,7 @@ Omit `model` and the daemon detects the agent's real backend (CC Switch, proxies
 
 1. **DeepSeek backend → `deepseek-flash`** for workers.
 2. **MiniMax backend → `MiniMax-M3.1-Flash`** for workers. `MiniMax-M4` is MiniMax's frontier model — it is used only for delegated frontier work on the MiniMax backend, never as a default worker model.
-3. **Frontier work stays with you, the director.** With `model_policy.frontier_delegate=true`, workers take frontier tasks on their own backend's frontier model: MiniMax → `MiniMax-M4`, Anthropic → `claude-fable-5-2` (or `claude-opus-5-5` if configured), OpenAI → `gpt-6.2-astra`, DeepSeek → `deepseek-v4-pro`, Moonshot → `kimi-k3.1-pro`, Zhipu → `glm-5.4`, Qwen → `qwen4-max`, Google → `gemini-4-carbon`, MiMo → `mimo-v2.6-pro-ultraspeed`, xAI → `grok-4.7`. `model_policy.frontier_model` overrides that choice.
+3. **Frontier work stays with you, the director.** With `model_policy.frontier_delegate=true`, workers take frontier tasks on their own backend's frontier model: MiniMax → `MiniMax-M4`, Anthropic → `claude-fable-5-2` (or `claude-opus-5-6` if configured), OpenAI → `gpt-6.3-astra`, DeepSeek → `deepseek-v4-pro`, Moonshot → `kimi-k3.1-pro`, Zhipu → `glm-5.4`, Qwen → `qwen4-max`, Google → `gemini-4-carbon`, MiMo → `mimo-v2.6-pro-ultraspeed`, xAI → `grok-4.7`. `model_policy.frontier_model` overrides that choice.
 4. **Explicit `model` on a task always wins.** Inspect decisions with `babysitter_model` (`detect` / `resolve` / `policy`).
 
 ## Supported agents
@@ -52,6 +52,51 @@ Omit `model` and the daemon detects the agent's real backend (CC Switch, proxies
 8. **Updates** — `babysitter_update` (`check` / `status` read-only; `apply` needs the user and verifies SHA-256).
 9. **Config** — `babysitter_config`: `max_concurrent`, `default_models`, `default_modes`, `model_policy`, `notify_webhook_url`, `custom_providers`, policy regexes.
 
+## Swarm mode — workers that talk to each other
+
+A swarm is a named group of workers that behave like a team instead of a batch. Each member gets a
+short name, a shared **board** to post notes on, and the ability to **DM** any other member. A DM
+**wakes** the recipient for another turn; a board post is passive and wakes nobody.
+
+Use a swarm when the work needs collaboration — one worker investigates, another implements, a third
+reviews — and you would otherwise be relaying messages by hand. Use plain `babysitter_spawn` when the
+tasks are independent; a swarm costs extra model calls because members talk to each other.
+
+`babysitter_swarm` takes an `action`:
+
+| action | what it does |
+| --- | --- |
+| `create` | Spawns named members into a swarm. Each member: `name`, `provider`, `prompt`, optional `role`, `cwd`, `tier`, `model`, `mode`. Returns the swarm id and session IDs immediately. |
+| `list` | Your swarms. |
+| `status` | Members, board tail, unread DMs, remaining wake-up budget. |
+| `board` | Read the board posts. |
+| `inbox` | Read the messages addressed to you (`ack: true` marks them read). |
+| `dm` | Message a member (`swarm_id`, `to`, `text`). Wakes that member for another turn. |
+| `post` | Add a note to the board (`swarm_id`, `text`). Wakes nobody. |
+| `stop` | Close a swarm and stop its member sessions. |
+
+```json
+{"action": "create", "name": "auth-refactor", "members": [
+  {"name": "scout", "provider": "codex", "role": "researcher", "prompt": "Find where the session cookie is set."},
+  {"name": "fixer", "provider": "claude", "role": "implementer", "prompt": "Fix the cookie expiry bug once you know where it is."}
+]}
+```
+
+Members talk through a small CLI that the daemon injects into their environment, so they can reach
+each other on any provider:
+
+```
+python "<server>/swarm_cli.py" board-post "the bug is in auth.py:42"
+python "<server>/swarm_cli.py" dm fixer "found it — please fix"
+python "<server>/swarm_cli.py" board-read
+```
+
+A swarm member's session stays **live** between turns (idle but resumable), so a DM continues the
+same conversation. Two limits keep a swarm from running away: the swarm's turn budget
+(`swarm_turn_budget`, default 40 wake-ups) and the per-session `max_turns`. A message that trips the
+risky-command policy pauses for **your** approval, exactly like a director prompt — a peer cannot
+make another worker run something destructive without you seeing it.
+
 ## Reporting back
 
 - Lead with the tool's `summary` line; then session IDs, providers, and resolved model/backend/tier.
@@ -65,4 +110,4 @@ When the user asks to see, watch, or monitor background sessions in Antigravity,
 
 [Background agents](sidecar://agent-babysitter/board/)
 
-Clicking it toggles the side pane: live logs, approve/deny, stop, follow-up prompts, mode switch, theme toggle, update banner, keyboard shortcuts (`j`/`k`, `a`/`d`, `/`, `r`, `1`/`2`/`3`, `Esc`). Only the user approves risky actions.
+Clicking it toggles the side pane: live logs, approve/deny, stop, follow-up prompts, mode switch, theme toggle, update banner, keyboard shortcuts (`j`/`k`, `a`/`d`, `/`, `r`, `1`/`2`/`3`/`4`, `Esc`). Only the user approves risky actions.

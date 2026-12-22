@@ -178,6 +178,62 @@ function readVersion(stateDir) {
   return ''
 }
 
+// Swarms: named groups of workers with a shared board and direct messages.
+// The daemon owns every write; the board only reads the file.
+function swarmRows(swarmsObj) {
+  const rows = []
+  for (const [id, s] of Object.entries(swarmsObj || {})) {
+    if (!s || typeof s !== 'object') continue
+    const members = []
+    for (const [name, mem] of Object.entries(s.members || {})) {
+      if (!mem || typeof mem !== 'object') continue
+      members.push({
+        name: name,
+        role: mem.role || '',
+        provider: mem.provider || '',
+        model: mem.model || '',
+        tier: mem.tier || '',
+        status: mem.status || 'live',
+        resumable: mem.resumable !== false,
+        sessionId: mem.session_id || '',
+      })
+    }
+    members.sort((a, b) => a.name.localeCompare(b.name))
+    const board = Array.isArray(s.board) ? s.board : []
+    const dms = Array.isArray(s.dms) ? s.dms : []
+    rows.push({
+      swarmId: s.id || id,
+      name: s.name || id,
+      director: s.director || '',
+      createdAt: s.created_at || '',
+      closed: Boolean(s.closed),
+      closeReason: s.close_reason || '',
+      members,
+      board: board.map(p => ({
+        id: p.id || '',
+        author: p.author || '',
+        at: p.at || '',
+        kind: p.kind || 'post',
+        text: p.text || '',
+      })),
+      dms: dms.map(d => ({
+        id: d.id || '',
+        from: d.from || '',
+        to: d.to || '',
+        at: d.at || '',
+        text: d.text || '',
+        read: Boolean(d.read),
+        held: Boolean(d.held),
+        refused: Boolean(d.refused),
+      })),
+      turnsUsed: Number(s.turns_used || 0),
+      turnBudget: Number(s.turn_budget || 0),
+    })
+  }
+  rows.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
+  return rows
+}
+
 export async function readState(stateDir) {
   const sessions = sessionRows(
     readJson(join(stateDir, 'sessions.json'), {}),
@@ -188,6 +244,8 @@ export async function readState(stateDir) {
   const providersDoc = readJson(join(stateDir, 'providers.json'), {})
   const providers = Array.isArray(providersDoc && providersDoc.providers) ? providersDoc.providers : []
   const updateDoc = readJson(join(stateDir, 'update_status.json'), null)
+  const swarmsDoc = readJson(join(stateDir, 'swarms.json'), {})
+  const swarms = swarmRows(swarmsDoc && swarmsDoc.swarms)
 
   // Reconcile sessions if approvals.json was flushed slightly ahead of sessions.json.
   const approvalById = new Map(approvals.map(a => [a.approvalId, a]))
@@ -216,6 +274,7 @@ export async function readState(stateDir) {
     approvals,
     counts,
     providers,
+    swarms,
     update: updateDoc && typeof updateDoc === 'object' ? updateDoc : null,
     version: readVersion(stateDir),
     activeSlots: counts.running || 0,

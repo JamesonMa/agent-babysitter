@@ -108,7 +108,7 @@ _CORE_SPECS: tuple[ProviderSpec, ...] = (
         default_mode="auto",
         resume_flag=("--session",),
         npm_candidates=("@opencode/cli/bin/opencode.exe", "@opencode-ai/cli/bin/opencode.exe"),
-        install_hint="npm install -g opencode-ai",
+        install_hint="npm install -g @opencode/cli",
         capabilities=("headless", "json", "resume", "model"),
     ),
     ProviderSpec(
@@ -496,9 +496,10 @@ _CORE_SPECS: tuple[ProviderSpec, ...] = (
         pre_args=("run",),
         prompt_flag=(),
         model_flag=("--model",),
+        resume_flag=("--session",),
         install_hint="Install MiMo Code: https://mimo.xiaomi.com/install  (or npm install -g @mimo-ai/cli)",
         experimental=True,
-        capabilities=("headless", "model"),
+        capabilities=("headless", "resume", "model"),
     ),
     ProviderSpec(
         name="mock",
@@ -692,12 +693,26 @@ def default_mode(provider: str) -> str:
         return "default"
 
 
+def supports_resume(provider: str) -> bool:
+    """True when the CLI can continue an earlier conversation.
+
+    A provider without a resume flag starts every turn with a fresh context,
+    so a swarm member on it cannot keep a continuous conversation.
+    """
+    try:
+        spec = _spec(normalize_provider(provider))
+    except ValueError:
+        return False
+    return bool(spec.resume_flag)
+
+
 @dataclass(frozen=True)
 class CommandSpec:
     """Resolved executable argv + optional stdin input for a CLI turn."""
 
     argv: list[str]
     stdin_text: str | None = None
+    env: dict[str, str] | None = None
 
 
 def _npm_bin_dir() -> Path | None:
@@ -860,8 +875,14 @@ def build_command(
     effort: str | None = None,
     external_session_id: str | None = None,
     mode: str = "default",
+    env: dict[str, str] | None = None,
 ) -> CommandSpec:
-    """Build the headless subprocess command for a provider turn in `mode`."""
+    """Build the headless subprocess command for a provider turn in `mode`.
+
+    `env` holds extra environment variables for the child process (a swarm
+    member's token, for instance). They are merged over the daemon's own
+    environment when the process is spawned.
+    """
     canonical = normalize_provider(provider)
     prefix = resolve_cli_prefix(canonical)
     flags = mode_flags(canonical, mode)
@@ -882,7 +903,7 @@ def build_command(
             args.extend(["--effort", effort])
         if external_session_id:
             args.extend(["--resume", external_session_id])
-        return CommandSpec(argv=args)
+        return CommandSpec(argv=args, env=env)
 
     if canonical == "codex":
         # Exec-level options (-s, --approve-for-me, -c) must precede the
@@ -904,7 +925,7 @@ def build_command(
             if model:
                 args.extend(["-m", model])
             args.append(prompt)
-            return CommandSpec(argv=args)
+            return CommandSpec(argv=args, env=env)
         args = [
             *prefix,
             "exec",
@@ -921,7 +942,7 @@ def build_command(
         if model:
             args.extend(["-m", model])
         args.append(prompt)
-        return CommandSpec(argv=args)
+        return CommandSpec(argv=args, env=env)
 
     if canonical == "opencode":
         args = [
@@ -936,7 +957,7 @@ def build_command(
         if external_session_id:
             args.extend(["--session", external_session_id])
         args.append(prompt)
-        return CommandSpec(argv=args)
+        return CommandSpec(argv=args, env=env)
 
     if canonical == "mock":
         script = (
@@ -956,7 +977,7 @@ def build_command(
                 "sid": external_session_id,
             }
         )
-        return CommandSpec(argv=[*prefix, "-c", script, payload])
+        return CommandSpec(argv=[*prefix, "-c", script, payload], env=env)
 
     spec = _spec(canonical)
     args = [*prefix]
@@ -977,7 +998,7 @@ def build_command(
         args.extend([*spec.prompt_flag, prompt])
     else:
         args.append(prompt)
-    return CommandSpec(argv=args)
+    return CommandSpec(argv=args, env=env)
 
 
 def parse_stream_line(provider: str, raw_line: str) -> dict[str, Any]:

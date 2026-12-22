@@ -3,7 +3,7 @@
     "agent-babysitter": {
       "command": "python",
       "args": [
-        "${CLAUDE_PLUGIN_ROOT}/server/babysitter_mcp.py"
+        "${CLAUDE_PLUGIN_ROOT:-.}/server/babysitter_mcp.py"
       ],
       "env": {
         "PYTHONIOENCODING": "utf-8",

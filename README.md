@@ -2,7 +2,7 @@
 
 [![Release](https://img.shields.io/github/v/release/JamesonMa/agent-babysitter?label=release)](https://github.com/JamesonMa/agent-babysitter/releases/latest)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-2.0.2-blue.svg)](VERSION)
+[![Version](https://img.shields.io/badge/version-2.1.0-blue.svg)](VERSION)
 [![Python](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/)
 [![Node](https://img.shields.io/badge/node-20%2B-339933.svg)](https://nodejs.org/)
 
@@ -74,7 +74,7 @@ claude plugin marketplace add JamesonMa/agent-babysitter
 claude plugin install agent-babysitter@agent-babysitter
 ```
 
-Restart the session. This loads the `babysitter` skill, the `agent-babysitter` MCP server (16 tools), and the Claude Code TUI panel. Claude Code keeps the plugin updated from the marketplace.
+Restart the session. This loads the `babysitter` skill, the `agent-babysitter` MCP server (17 tools), and the Claude Code TUI panel. Claude Code keeps the plugin updated from the marketplace.
 
 ### Option 2 — Download from GitHub Releases
 
@@ -170,7 +170,7 @@ Providers are often redirected behind the scenes (CC Switch, proxies, custom bas
   - plus `~/.<provider>/config.*`, `~/.<provider>/settings.*`, and `~/.config/<provider>/...` for the remaining providers
 - **CC Switch** — legacy `~/.cc-switch/config.json` **and** CC Switch v4's `~/.cc-switch/cc-switch.db` (SQLite) + `settings.json`. CC Switch fills in only when the live config files say nothing or point at its local proxy.
 
-For example, if `~/.claude/settings.json` points `ANTHROPIC_BASE_URL` at `https://api.deepseek.com/anthropic` with `ANTHROPIC_MODEL=deepseek-flash[1M]`, detection reports **backend `deepseek`, model `deepseek-flash`**. The same reading applies to OpenCode (`deepseek/deepseek-v4-pro` from `opencode.json`), OpenClaw (`deepseek/deepseek-flash`), Hermes (`deepseek-v4-pro` from `config.yaml`), Grok (gateway-mapped `claude-opus-5-5`), CodeBuddy (`gpt-6.1-sol`), and Gemini (via CC Switch when `settings.json` has no model).
+For example, if `~/.claude/settings.json` points `ANTHROPIC_BASE_URL` at `https://api.deepseek.com/anthropic` with `ANTHROPIC_MODEL=deepseek-flash[1M]`, detection reports **backend `deepseek`, model `deepseek-flash`**. The same reading applies to OpenCode (`deepseek/deepseek-v4-pro` from `opencode.json`), OpenClaw (`deepseek/deepseek-flash`), Hermes (`deepseek-v4-pro` from `config.yaml`), Grok (gateway-mapped `claude-opus-5-6`), CodeBuddy (`gpt-6.1-sol`), and Gemini (via CC Switch when `settings.json` has no model).
 
 Configured models are exposed as `models.configured_models` and merged into `models.known`, together with the agent's native model ids — so Claude Code still lists every Anthropic id even when redirected to DeepSeek, and Grok keeps xAI ids alongside its gateway model. Claude Code's extended-context suffix (`deepseek-flash[1M]`) is stripped to the real API model id. When no hints exist, the provider's native backend is assumed (Claude → Anthropic, Codex → OpenAI, Kimi → Moonshot, MiniMax → MiniMax, Gemini → Google, Qwen → Qwen, MiMo → MiMo, Grok → xAI).
 
@@ -206,21 +206,23 @@ Every id below is the exact string the vendor's API expects.
 
 | Backend | `cheap` | `standard` | `frontier` (used only when `frontier_delegate: true`) |
 | --- | --- | --- | --- |
-| `anthropic` | `claude-haiku-5-5` | `claude-sonnet-5-5` | `claude-fable-5-2` |
-| `openai` | `gpt-6-luna` | `gpt-6.2-sol` | `gpt-6.2-astra` |
+| `anthropic` | `claude-haiku-5-5` | `claude-sonnet-5-6` | `claude-fable-5-2` |
+| `openai` | `gpt-6-luna` | `gpt-6.2-sol` | `gpt-6.3-astra` |
 | `deepseek` | `deepseek-flash` | `deepseek-flash` | `deepseek-v4-pro` |
 | `minimax` | `MiniMax-M3.1-Flash` | `MiniMax-M3.1-Flash` | `MiniMax-M4` |
 | `moonshot` | `kimi-k3.1-pro` | `kimi-k3.1-pro` | `kimi-k3.1-pro` |
 | `zhipu` | `glm-5.3-flash` | `glm-5.3` | `glm-5.4` |
 | `qwen` | `qwen3.8-flash` | `qwen3.7-plus` | `qwen4-max` |
-| `google` | `gemini-4-hydrogen` | `gemini-4-neon` | `gemini-4-carbon` |
+| `google` | `gemini-helium` | `gemini-4-neon` | `gemini-4-carbon` |
 | `mimo` | `mimo-v2.6-flash` | `mimo-v2.6-pro` | `mimo-v2.6-pro-ultraspeed` |
 | `xai` | `grok-4.3` | `grok-4.6` | `grok-4.7` |
 | `openrouter` / `local` / `unknown` | — (CLI default) | — (CLI default) | — |
 
-Known sibling ids (e.g. `claude-opus-5-5`, `claude-mythos-5-2`, `gpt-6.1-terra`, `MiniMax-M4-Highspeed`, `kimi-k3`, `glm-5.3-flashx`, `qwen3.8-max`, `gemini-4-argon`, `grok-4.5`) are listed per provider by `babysitter_providers`.
+Known sibling ids (e.g. `claude-opus-5-6`, `claude-mythos-5-2`, `gpt-6.2-astra`, `MiniMax-M4-Highspeed`, `kimi-k3.2-flash`, `glm-5.3-flashx`, `qwen3.8-max`, `grok-4.5`) are listed per provider by `babysitter_providers`.
 
-Note on Claude: Anthropic positions **Fable 5.2** ($8/$40) as the frontier model for the hardest reasoning and **Opus 5.5** ($4/$20) as the recommended default for most coding work; **Mythos 5.2** is the same underlying model with fewer safety layers (check eligibility in your account). To delegate frontier work to Opus 5.5 instead of Fable 5.2, set `catalog.anthropic.frontier` to `claude-opus-5-5`.
+Recent lineup changes: **GPT-6.3 Astra** (`gpt-6.3-astra`) released Dec 11, 2026 supersedes GPT-6.2 Astra as OpenAI's frontier model; **Gemini Helium** (`gemini-helium`) released Dec 18, 2026 replaces `gemini-4-hydrogen` as Google's cheap tier, and `gemini-4-argon` was retired Dec 15, 2026 (auto-routes to `gemini-4-carbon`). Claude **Opus 5.6** and **Sonnet 5.6** shipped Dec 21, 2026 at 5.5 prices; Kimi **K3.2 Flash** (`kimi-k3.2-flash`) launched Dec 22, 2026 (available in Kimi Code; public API ramp in progress).
+
+Note on Claude: Anthropic positions **Fable 5.2** ($8/$40) as the frontier model for the hardest reasoning and **Opus 5.6** ($4/$20) as the recommended default for most coding work; **Sonnet 5.6** ($2/$10) is the current standard-tier Sonnet; **Mythos 5.2** is the same underlying model as Fable 5.2 with fewer safety layers (check eligibility in your account). To delegate frontier work to Opus 5.6 instead of Fable 5.2, set `catalog.anthropic.frontier` to `claude-opus-5-6`.
 
 Model lineups change fast — override anything with `model_policy.catalog`, `deepseek_model`, `minimax_model`, or an explicit `model` on the task.
 
@@ -229,8 +231,8 @@ Model lineups change fast — override anything with `model_policy.catalog`, `de
 <details>
 <summary><strong>How Claude Code and Codex handle models</strong></summary>
 
-- **Claude Code** (`claude --model`): accepts the tier aliases `haiku`, `sonnet`, `opus`, `fable`, `mythos` or a full model id — every id is passed through unchanged, so both Anthropic models and redirect targets such as DeepSeek work. Aliases resolve through `ANTHROPIC_DEFAULT_<ALIAS>_MODEL` (in `~/.claude/settings.json` `env` or the shell), and `ANTHROPIC_MODEL` overrides the default for new sessions. Current ids verified from Claude Code 2.1.x: `claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-opus-5-5`, `claude-fable-5-2`, `claude-mythos-5-2` (plus older 4.x/5.0 ids). Their `models` metadata also exposes `aliases` and keeps every native Anthropic id in `known` even when detection reports backend `deepseek`. Claude Code's reasoning effort flag is `--effort low|medium|high|xhigh|max` (supported by our adapter).
-- **Codex** (`codex exec -m/--model`): model comes from `-m`, `config.toml` `model`/profiles, or the built-in catalog. Run `codex debug models` to see the live catalog — Codex 0.171 exposes 14 entries (visible: `gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.1-terra`, `gpt-6.1-sol`, `gpt-6-astra`, `gpt-6-sol`, `gpt-6-luna`, `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna`, `gpt-5.5`; hidden: Daybreak Blue/Red, `codex-auto-review`). Reasoning effort is passed as `-c model_reasoning_effort="<level>"`. Calling `babysitter_providers({"probe": true})` includes the live Codex catalog under `models.discovered` and derives tier models from it, so future model updates don't require editing the static catalog. Static defaults: cheap `gpt-6-luna`, standard `gpt-6.2-sol`, frontier `gpt-6.2-astra`.
+- **Claude Code** (`claude --model`): accepts the tier aliases `haiku`, `sonnet`, `opus`, `fable`, `mythos` or a full model id — every id is passed through unchanged, so both Anthropic models and redirect targets such as DeepSeek work. Aliases resolve through `ANTHROPIC_DEFAULT_<ALIAS>_MODEL` (in `~/.claude/settings.json` `env` or the shell), and `ANTHROPIC_MODEL` overrides the default for new sessions. Current ids verified from Claude Code 2.1.355: `claude-haiku-5-5`, `claude-sonnet-5-6`, `claude-opus-5-6`, `claude-fable-5-2`, `claude-mythos-5-2` (plus previous 5.5 and older 4.x/5.0 ids). Their `models` metadata also exposes `aliases` and keeps every native Anthropic id in `known` even when detection reports backend `deepseek`. Claude Code's reasoning effort flag is `--effort low|medium|high|xhigh|max` (supported by our adapter).
+- **Codex** (`codex exec -m/--model`): model comes from `-m`, `config.toml` `model`/profiles, or the built-in catalog. Run `codex debug models` to see the live catalog — Codex 0.171 exposed 14 entries (visible: `gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.1-terra`, `gpt-6.1-sol`, `gpt-6-astra`, `gpt-6-sol`, `gpt-6-luna`, `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna`, `gpt-5.5`; hidden: Daybreak Blue/Red, `codex-auto-review`). GPT-6.3 Astra (`gpt-6.3-astra`, released Dec 11, 2026) is the current frontier model in Codex and the API; `codex debug models` in current releases lists it. Reasoning effort is passed as `-c model_reasoning_effort="<level>"`. Calling `babysitter_providers({"probe": true})` includes the live Codex catalog under `models.discovered` and derives tier models from it, so future model updates don't require editing the static catalog. Static defaults: cheap `gpt-6-luna`, standard `gpt-6.2-sol`, frontier `gpt-6.3-astra`.
 
 </details>
 
@@ -244,7 +246,7 @@ Model lineups change fast — override anything with `model_policy.catalog`, `de
 | --- | --- | --- | --- |
 | `claude` | `claude` | `@anthropic-ai/claude-code` | `claude -p … --output-format stream-json` |
 | `codex` (alias `chatgpt`) | `codex` | `@openai/codex` | `codex exec … --json` |
-| `opencode` | `opencode` | `opencode-ai` | `opencode run --format json` |
+| `opencode` | `opencode` | `@opencode/cli` | `opencode run --format json` |
 | `kimi` | `kimi` | `@moonshot-ai/kimi-code` | `kimi -p … --output-format stream-json` |
 | `minimax` | `mcode` | `@minimax-ai/code` | `mcode exec … --output-format json` |
 | `pi` | `pi` | `@mariozechner/pi-coding-agent` | `pi -p … --mode json` |
@@ -312,7 +314,7 @@ Both talk to the same daemon, but their workers are isolated:
 
 ---
 
-## MCP tools (16)
+## MCP tools (17)
 
 | Tool | Purpose |
 | --- | --- |
@@ -331,9 +333,49 @@ Both talk to the same daemon, but their workers are isolated:
 | `babysitter_config` | Update concurrency, default models/modes, `model_policy`, webhook, custom providers, policy regexes. Security-sensitive fields require the user path. |
 | `babysitter_providers` | Installed agents, CLI paths, versions, capabilities, modes, **models** (tiers/known/detected/configured), install hints. |
 | `babysitter_model` | Explain detection (`detect`), routing (`resolve`), or policy (`policy`). |
+| `babysitter_swarm` | Swarm mode: `create` / `list` / `status` / `board` / `inbox` / `dm` / `post` / `stop`. |
 | `babysitter_update` | GitHub updates: `check` / `status` (read-only), `apply` (user-confirmed, SHA-256 verified). |
 
 **Non-blocking by design:** the director is instructed never to call `babysitter_wait` unless the user explicitly demands it — use `babysitter_inbox` instead.
+
+---
+
+## Swarm mode — workers that talk to each other
+
+`babysitter_spawn` gives you independent workers. **Swarm mode** gives you a *team*: a named group of
+workers that share a board, message each other directly, and keep talking in the background.
+
+- **A shared board.** Any member posts a note; every member can read it. A post is passive — it wakes
+  nobody, so a busy swarm cannot storm itself.
+- **1-to-1 messages.** A DM wakes the recipient for another turn. That is the only thing that starts
+  a new model call.
+- **Continuous chat.** A swarm member's session goes `live` between turns — idle but *resumable* —
+  so the next message continues the same conversation instead of starting from nothing.
+- **Works on every provider.** Members talk through a small CLI the daemon injects into their
+  environment, so no MCP support is required from the underlying CLI.
+
+```json
+{"action": "create", "name": "auth-refactor", "members": [
+  {"name": "scout", "provider": "codex", "role": "researcher", "prompt": "Find where the session cookie is set."},
+  {"name": "fixer", "provider": "claude", "role": "implementer", "prompt": "Fix the cookie expiry bug once you know where it is."}
+]}
+```
+
+The director can join in: `action: "dm"` messages a member (waking it), `action: "post"` adds a board
+note, `action: "inbox"` reads what the workers sent you. The **Swarm** tab in the board shows the
+members, the board and the messages addressed to you.
+
+**What keeps a swarm honest.** A member gets a scoped token for its own swarm, so it can only act as
+itself and cannot reach another swarm or the director's tools. A message that trips the risky-command
+policy pauses for **your** approval exactly like a director prompt — a peer cannot turn another
+worker into running something destructive without you seeing it. The swarm's turn budget
+(`swarm_turn_budget`, default 40 wake-ups) and the per-session `max_turns` cap the cost, and a swarm
+that goes quiet for `swarm_idle_timeout` (default 30 min) is closed automatically — a swarm with a
+member in the middle of a turn is not considered idle.
+
+A provider without a resume flag (`kilo`, `cline`, `aider`, `amp`, `droid`, `grok`) still
+works as a swarm member, but each turn starts with a fresh context — the board is where it keeps what
+it learned.
 
 ---
 
@@ -343,9 +385,10 @@ Both talk to the same daemon, but their workers are isolated:
 
 - **At a glance:** provider/model catalog side pane, director badges (`by claude` / `by codex`), model/backend/tier tooltip, active/queued counts.
 - **Control:** approve, deny, stop, send prompts, switch modes, read live logs, and see an update banner.
+- **Swarm tab:** swarm picker, members with role and provider, the shared board, and the messages addressed to you — post a note or DM a member (a DM wakes them).
 - **Readable anywhere:** self-contained light/dark theme (`--ab-*` token namespace, immune to host CSS variables), AA contrast, per-provider colors, status-tinted cards, theme/density toggles, responsive row layout.
 - **Audit trail:** approval pauses/grants/denials and mode changes are logged (`GATE` tag).
-- **Keyboard:** `j`/`k` select, `a`/`d` approve/deny the visible approval only, `/` search, `r` refresh, `1`/`2`/`3` or arrow keys tabs, `Esc` close.
+- **Keyboard:** `j`/`k` select, `a`/`d` approve/deny the visible approval only, `/` search, `r` refresh, `1`/`2`/`3`/`4` or arrow keys tabs, `Esc` close.
 
 A Claude Code TUI panel lives in `hooks/register.tsx`.
 
@@ -357,7 +400,7 @@ A Claude Code TUI panel lives in `hooks/register.tsx`.
 
 - Installed trees / board: `~/.agent-babysitter/state` (override with `BABYSITTER_STATE_DIR`).
 - Development checkout: `<repo>/state` unless `BABYSITTER_STATE_DIR` is set.
-- Contains `sessions.json`, `approvals.json`, `config.json`, `providers.json`, `update_status.json`, and `logs/`.
+- Contains `sessions.json`, `approvals.json`, `config.json`, `providers.json`, `update_status.json`, `swarms.json`, `swarm_tokens.json`, and `logs/`.
 
 ### Custom providers (wire any CLI)
 
@@ -402,7 +445,7 @@ From MCP: `babysitter_update` (`action: "check" | "apply" | "status"`, optional 
 
 ## Security model
 
-- **Model path (`/rpc`) is restricted:** `babysitter_config` refuses allow/deny policy lists, `custom_providers`, `update_repo/channel`, webhook, default models/modes, and `director_defaults`; `babysitter_update apply` and repository overrides require the user path (Background Agents panel `/user/*` or CLI).
+- **Model path (`/rpc`) is restricted:** `babysitter_config` refuses `permission_mode`, allow/deny policy lists, `custom_providers`, `update_repo/channel/auto_check/check_interval`, webhook, default models/modes, and `director_defaults`; `babysitter_update apply` and repository overrides require the user path (Background Agents panel `/user/*` or CLI).
 - **Approvals are a workflow/user gate:** the director is instructed to ask the user before `babysitter_decide`, but a prompt-injected model is not a hard security boundary against itself. Cross-director decisions are always blocked (even with `scope: "all"`). Review risky work in the panel.
 - **Updater fails closed:** release assets must carry a published `sha256:` digest; the repo is pinned to the configured repository; archives are link/traversal/size-checked.
 - **Windows shims are never run through `cmd.exe`:** `.cmd`/`.bat` npm shims resolve directly to their node script or executable; child processes are killed as a process tree.
@@ -479,7 +522,7 @@ No. It reads each agent's own config files to learn model/provider/base-URL hint
 <details>
 <summary><strong>Where are sessions, approvals, and config stored?</strong></summary>
 
-In `~/.agent-babysitter/state` (or `BABYSITTER_STATE_DIR`): `sessions.json`, `approvals.json`, `config.json`, `providers.json`, `update_status.json`, and `logs/`. A development checkout uses `<repo>/state` instead unless overridden.
+In `~/.agent-babysitter/state` (or `BABYSITTER_STATE_DIR`): `sessions.json`, `approvals.json`, `config.json`, `providers.json`, `update_status.json`, `swarms.json`, `swarm_tokens.json`, and `logs/`. A development checkout uses `<repo>/state` instead unless overridden.
 
 </details>
 
@@ -513,15 +556,17 @@ Contributions are welcome — bug reports, provider fixes, docs, and board impro
 ### Repository layout
 
 ```text
-VERSION                         single version source (2.0.2)
+VERSION                         single version source (2.1.0)
 plugin.json / .claude-plugin/   agent manifests (Antigravity plugin.json; Claude Code plugin.json + marketplace.json)
 SKILL.md / skills/babysitter/   director playbooks (non-blocking, routing, model rules)
 CLAUDE.md                       contributor/agent engineering guide
 TODO.md                         status / roadmap checklist
 server/
-  babysitter_mcp.py             16-tool MCP stdio proxy
+  babysitter_mcp.py             17-tool MCP stdio proxy
   daemon.py                     loopback daemon + /user/* actions
-  manager.py                    async pool, inbox, approvals, director scoping, webhook
+  manager.py                    async pool, inbox, approvals, director scoping, webhook, swarms
+  swarm.py                      swarm store (members, board, DMs, per-member tokens)
+  swarm_cli.py                  worker-facing swarm CLI
   models.py                     backend detection + cost-aware model policy
   providers.py                  declarative registry for 27 real CLIs + mock
   updater.py                    GitHub auto-updater (check/apply/status)
@@ -537,12 +582,13 @@ tests/                          Python + Node test suites
 
 ### Running tests
 
-154 tests (Python 3.13 / Node 24):
+206 tests (Python 3.13 / Node 24):
 
 ```bash
-python tests/test_babysitter.py     # 37 tests: policy, modes, daemon, MCP e2e
-python tests/test_v2.py             # 98 tests: providers/models, updater security, director scoping, inbox, installer, board assets
-node --test sidecars/board/state.test.mjs sidecars/board/daemon_api.test.mjs sidecars/board/board_v2.test.mjs   # 19 tests
+python tests/test_babysitter.py     # 38 tests: policy, modes, daemon, MCP e2e
+python tests/test_v2.py             # 137 tests: providers/models, updater security, director scoping, inbox, installer, board assets, swarms
+python tests/test_swarm_http.py     # 3 tests: worker CLI over the real daemon HTTP surface
+node --test sidecars/board/state.test.mjs sidecars/board/daemon_api.test.mjs sidecars/board/board_v2.test.mjs sidecars/board/swarm_panel.test.mjs   # 28 tests
 ```
 
 Useful checks before opening a PR:
@@ -561,7 +607,7 @@ See [CLAUDE.md](CLAUDE.md) for architecture invariants, security boundaries, mod
 - Add the real `ProviderSpec` in `server/providers.py` with its real CLI binary, headless flags, stream parser, and model flag.
 - Add its backend/model ids to `DEFAULT_CATALOG` / `KNOWN_MODELS` in `server/models.py` and a live config path to `PROVIDER_CONFIG_FILES`.
 - If it has a UI color, add the `--ab-p-<provider>` tokens (light/dark), `.provider-badge[data-provider="<name>"]`, and update provider test lists.
-- Run the three test suites and update docs/SKILL.md examples when behavior changes.
+- Run the test suites and update docs/SKILL.md examples when behavior changes.
 
 ---
 

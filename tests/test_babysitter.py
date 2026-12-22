@@ -431,6 +431,35 @@ class DaemonTests(unittest.TestCase):
         base.update(spec)
         return self.client.call_tool("babysitter_spawn", base)["sessions"][0]
 
+    def test_mcp_client_recovers_from_a_daemon_killed_without_cleanup(self) -> None:
+        """A daemon that dies hard leaves daemon.json behind.
+
+        The client must not trust that stale file: it has to notice the daemon
+        is gone, start a fresh one, and carry on. Otherwise every later call
+        fails with a raw "connection refused" (WinError 10061).
+        """
+        # Connect, so the client caches this daemon's (port, token, pid).
+        self.client.call_tool("babysitter_status", {})
+        info = _daemon_info(self.state_dir)
+        self.assertIsNotNone(info)
+
+        # Kill the daemon the way a crash would: forced, so it never runs its
+        # cleanup and daemon.json keeps pointing at a port nothing listens on.
+        subprocess.run(
+            ["taskkill", "/F", "/PID", str(info["pid"])],
+            capture_output=True,
+            check=False,
+        )
+        deadline = time.time() + 20
+        while time.time() < deadline and not _port_closed(info["port"]):
+            time.sleep(0.05)
+        self.assertTrue(_port_closed(info["port"]))
+        self.assertTrue((self.state_dir / "daemon.json").is_file())
+
+        # The next call must recover rather than fail with 10061.
+        status = self.client.call_tool("babysitter_status", {})
+        self.assertEqual(status["summary"], "no sessions | slots 0/16")
+
     def test_daemon_rejects_a_wrong_token(self) -> None:
         self._spawn()
         status, body = _daemon_post(self.state_dir, "/rpc", {"tool": "babysitter_status", "args": {}}, token="wrong")
@@ -554,6 +583,7 @@ class McpEndToEndTests(unittest.TestCase):
             "babysitter_providers",
             "babysitter_model",
             "babysitter_update",
+            "babysitter_swarm",
         }
         self.assertEqual(tool_names, expected_tools)
 

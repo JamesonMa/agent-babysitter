@@ -9,20 +9,23 @@ using, then picks the cheapest model that fits the requested task tier:
 3. Frontier intelligence -> handled by the director itself. If delegation is
    explicitly enabled (``frontier_delegate``), the worker uses its own
    backend's frontier model: MiniMax -> ``MiniMax-M4``, Anthropic ->
-   ``claude-fable-5-2``, OpenAI -> ``gpt-6.2-astra``, DeepSeek ->
+   ``claude-fable-5-2``, OpenAI -> ``gpt-6.3-astra``, DeepSeek ->
    ``deepseek-v4-pro``, etc. An explicit ``frontier_model`` policy value
    overrides that choice.
 
-Verified against the installed CLIs (Dec 2026):
-- Claude Code 2.1.x: ``--model`` accepts the tier aliases ``haiku``, ``sonnet``,
+Verified against the installed CLIs and vendor docs (Dec 22, 2026):
+- Claude Code 2.1.355: ``--model`` accepts the tier aliases ``haiku``, ``sonnet``,
   ``opus``, ``fable``, ``mythos`` or a full model id; aliases resolve through
   ``ANTHROPIC_DEFAULT_<ALIAS>_MODEL`` (settings.json env or shell). Current ids:
-  ``claude-haiku-5-5``, ``claude-sonnet-5-5``, ``claude-opus-5-5``,
+  ``claude-haiku-5-5``, ``claude-sonnet-5-6``, ``claude-opus-5-6``,
   ``claude-fable-5-2``, ``claude-mythos-5-2`` (same underlying model as Fable,
-  fewer safety layers). ``ANTHROPIC_MODEL`` overrides the default model.
-- Codex 0.171.x: ``codex debug models`` renders the live model catalog. Visible
-  slugs: gpt-6.2-sol, gpt-6.2-astra, gpt-6.1-terra, gpt-6.1-sol, gpt-6-astra,
-  gpt-6-sol, gpt-6-luna, gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna, gpt-5.5.
+  fewer safety layers), plus the previous 5.5 ids. Opus/Sonnet 5.6 shipped
+  Dec 21, 2026 at unchanged prices. ``ANTHROPIC_MODEL`` overrides the default.
+- Codex: ``codex debug models`` renders the live model catalog. Codex 0.171
+  visible slugs: gpt-6.2-sol, gpt-6.2-astra, gpt-6.1-terra, gpt-6.1-sol,
+  gpt-6-astra, gpt-6-sol, gpt-6-luna, gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna,
+  gpt-5.5. GPT-6.3 Astra (``gpt-6.3-astra``, released Dec 11, 2026) is the
+  current OpenAI frontier model and is available in Codex and the API.
   Models are selected via ``-m/--model``, config.toml ``model`` or profiles, and
   reasoning effort via ``-c model_reasoning_effort="<level>"``.
 """
@@ -59,14 +62,14 @@ TIERS = ("cheap", "standard", "frontier")
 # Current model ids (December 2026). Keep these real: every id below is the
 # exact string the vendor's API expects.
 DEFAULT_CATALOG: dict[str, dict[str, str | None]] = {
-    "anthropic": {"cheap": "claude-haiku-5-5", "standard": "claude-sonnet-5-5", "frontier": "claude-fable-5-2"},
-    "openai": {"cheap": "gpt-6-luna", "standard": "gpt-6.2-sol", "frontier": "gpt-6.2-astra"},
+    "anthropic": {"cheap": "claude-haiku-5-5", "standard": "claude-sonnet-5-6", "frontier": "claude-fable-5-2"},
+    "openai": {"cheap": "gpt-6-luna", "standard": "gpt-6.2-sol", "frontier": "gpt-6.3-astra"},
     "deepseek": {"cheap": "deepseek-flash", "standard": "deepseek-flash", "frontier": "deepseek-v4-pro"},
     "minimax": {"cheap": "MiniMax-M3.1-Flash", "standard": "MiniMax-M3.1-Flash", "frontier": "MiniMax-M4"},
     "moonshot": {"cheap": "kimi-k3.1-pro", "standard": "kimi-k3.1-pro", "frontier": "kimi-k3.1-pro"},
     "zhipu": {"cheap": "glm-5.3-flash", "standard": "glm-5.3", "frontier": "glm-5.4"},
     "qwen": {"cheap": "qwen3.8-flash", "standard": "qwen3.7-plus", "frontier": "qwen4-max"},
-    "google": {"cheap": "gemini-4-hydrogen", "standard": "gemini-4-neon", "frontier": "gemini-4-carbon"},
+    "google": {"cheap": "gemini-helium", "standard": "gemini-4-neon", "frontier": "gemini-4-carbon"},
     "mimo": {"cheap": "mimo-v2.6-flash", "standard": "mimo-v2.6-pro", "frontier": "mimo-v2.6-pro-ultraspeed"},
     "xai": {"cheap": "grok-4.3", "standard": "grok-4.6", "frontier": "grok-4.7"},
     "openrouter": {"cheap": None, "standard": None, "frontier": None},
@@ -79,7 +82,7 @@ DEFAULT_POLICY: dict[str, Any] = {
     "default_tier": "cheap",
     "frontier_delegate": False,
     # None = use the backend's own frontier model (MiniMax -> MiniMax-M4,
-    # Anthropic -> claude-fable-5-2, OpenAI -> gpt-6.2-astra, ...).
+    # Anthropic -> claude-fable-5-2, OpenAI -> gpt-6.3-astra, ...).
     "frontier_model": None,
     "deepseek_model": "deepseek-flash",
     "minimax_model": "MiniMax-M3.1-Flash",
@@ -90,6 +93,7 @@ DEFAULT_POLICY: dict[str, Any] = {
 # served). Exposed on every provider in `babysitter_providers` and the board.
 KNOWN_MODELS: dict[str, tuple[str, ...]] = {
     "anthropic": (
+        "claude-opus-5-6", "claude-sonnet-5-6",
         "claude-mythos-5-2", "claude-fable-5-2", "claude-opus-5-5",
         "claude-sonnet-5-5", "claude-haiku-5-5",
         "claude-mythos-5-1", "claude-fable-5-1", "claude-mythos-5", "claude-fable-5",
@@ -97,17 +101,17 @@ KNOWN_MODELS: dict[str, tuple[str, ...]] = {
         "claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5",
     ),
     "openai": (
-        "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.1-sol",
+        "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.1-sol",
         "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol",
         "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5",
     ),
     "deepseek": ("deepseek-flash", "deepseek-v4-pro"),
     "minimax": ("MiniMax-M4", "MiniMax-M4-Highspeed", "MiniMax-M3.1-Flash", "MiniMax-M3"),
-    "moonshot": ("kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "kimi-k3"),
+    "moonshot": ("kimi-k3.2-flash", "kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "kimi-k3"),
     "zhipu": ("glm-5.4", "glm-5.3", "glm-5.3-flash", "glm-5.3-flashx", "glm-5v-turbo", "glm-5-turbo"),
     "qwen": ("qwen4-max", "qwen3.8-max", "qwen3.8-flash", "qwen3.7-plus", "qwen3.7-flash", "qwen3-coder-flash"),
-    "google": ("gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-4-argon"),
-    "mimo": ("mimo-v2.6-flash", "mimo-v2.6-pro", "mimo-v2.6-pro-ultraspeed"),
+    "google": ("gemini-helium", "gemini-4-neon", "gemini-4-carbon"),
+    "mimo": ("mimo-v2.6-flash", "mimo-v2.6-pro", "mimo-v2.6-pro-ultraspeed", "mimo-auto"),
     "xai": (
         "grok-4.7", "grok-4.6", "grok-4.5", "grok-4.3",
         "grok-4.20-multi-agent-0309", "grok-4.20-0309-reasoning",
@@ -148,11 +152,11 @@ _NATIVE_BACKEND: dict[str, str] = {
     "grok": "xai",
 }
 
-# Claude Code built-in tier aliases (current as of Claude Code 2.1.x).
+# Claude Code built-in tier aliases (current as of Claude Code 2.1.355).
 CLAUDE_CODE_ALIASES: dict[str, str] = {
     "haiku": "claude-haiku-5-5",
-    "sonnet": "claude-sonnet-5-5",
-    "opus": "claude-opus-5-5",
+    "sonnet": "claude-sonnet-5-6",
+    "opus": "claude-opus-5-6",
     "fable": "claude-fable-5-2",
     "mythos": "claude-mythos-5-2",
 }

@@ -104,7 +104,7 @@ AGENTS: dict[str, dict[str, Any]] = {
             config_rel=".config/opencode/opencode.json",
             config_format="opencode",
             detect_dirs=(".config/opencode", ".opencode"),
-            install_hint="npm install -g opencode-ai",
+            install_hint="npm install -g @opencode/cli",
         ),
         _agent(
             "kimi", "Kimi Code",
@@ -756,7 +756,10 @@ def _write_claude_plugin_config(
         "mcpServers": {
             "agent-babysitter": {
                 "command": python_exe,
-                "args": ["${CLAUDE_PLUGIN_ROOT}/server/babysitter_mcp.py"],
+                # The default keeps the server launchable when this file is read
+                # outside a plugin scope, where CLAUDE_PLUGIN_ROOT is unset and
+                # a bare ${CLAUDE_PLUGIN_ROOT} would resolve to a literal path.
+                "args": ["${CLAUDE_PLUGIN_ROOT:-.}/server/babysitter_mcp.py"],
                 "env": _env_block("claude", state_dir),
             }
         }

@@ -145,3 +145,52 @@ test('reconciles waiting_approval sessions whose approval is already decided', a
   assert.equal(s.counts.queued, 1)
   assert.equal(s.counts.stopped, 1)
 })
+test('reads swarms with members, board posts and messages', async () => {
+  const dir = mkTmp('baby-')
+  writeFileSync(join(dir, 'swarms.json'), JSON.stringify({
+    swarms: {
+      swm_1: {
+        id: 'swm_1', name: 'auth-refactor', director: 'claude',
+        created_at: '2026-12-22T10:00:00Z', closed: false,
+        turn_budget: 40, turns_used: 3,
+        members: {
+          fixer: { name: 'fixer', session_id: 'ses_1', role: 'implementer',
+            provider: 'codex', model: 'gpt-6-luna', tier: 'cheap', status: 'live', resumable: true },
+          scout: { name: 'scout', session_id: 'ses_2', role: 'researcher',
+            provider: 'claude', model: 'deepseek-flash', tier: 'cheap', status: 'live', resumable: false },
+        },
+        board: [
+          { id: 'post_1', author: 'scout', at: '2026-12-22T10:01:00Z', kind: 'post', text: 'found it' },
+          { id: 'post_2', author: 'system', at: '2026-12-22T10:02:00Z', kind: 'system', text: 'fixer joined' },
+        ],
+        dms: [
+          { id: 'dm_1', from: 'scout', to: 'director', at: '2026-12-22T10:03:00Z', text: 'need a human', read: false },
+        ],
+      },
+    },
+  }))
+  const s = await readState(dir)
+  assert.equal(s.swarms.length, 1)
+  const swarm = s.swarms[0]
+  assert.equal(swarm.name, 'auth-refactor')
+  assert.equal(swarm.director, 'claude')
+  assert.equal(swarm.members.length, 2)
+  // Members are sorted by name so the board renders them in a stable order.
+  assert.deepEqual(swarm.members.map(m => m.name), ['fixer', 'scout'])
+  assert.equal(swarm.members[0].role, 'implementer')
+  assert.equal(swarm.members[1].resumable, false)
+  assert.equal(swarm.board.length, 2)
+  assert.equal(swarm.board[0].text, 'found it')
+  assert.equal(swarm.dms.length, 1)
+  assert.equal(swarm.dms[0].to, 'director')
+  assert.equal(swarm.dms[0].held, false)
+  assert.equal(swarm.dms[0].refused, false)
+  assert.equal(swarm.turnsUsed, 3)
+  assert.equal(swarm.turnBudget, 40)
+})
+
+test('missing swarms.json degrades to an empty swarm list', async () => {
+  const dir = mkTmp('baby-')
+  const s = await readState(dir)
+  assert.deepEqual(s.swarms, [])
+})
