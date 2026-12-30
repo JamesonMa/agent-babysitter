@@ -11,6 +11,26 @@ import providers
 import swarm as swarm_mod
 from records import _utc_now
 
+SWARM_RESPONSE_LIMIT = 10
+SWARM_RESPONSE_TEXT_LIMIT = 1000
+SWARM_WAKE_CONTEXT_POSTS = 5
+SWARM_WAKE_CONTEXT_CHARS = 800
+
+
+def _clip_swarm_text(text: Any, limit: int) -> str:
+    """Clip a board/DM body for tool responses and wake context."""
+    value = str(text or "")
+    if len(value) <= limit:
+        return value
+    return value[:limit].rstrip() + f"… (+{len(value) - limit} chars clipped)"
+
+
+def _compact_swarm_item(item: dict[str, Any]) -> dict[str, Any]:
+    out = dict(item)
+    if "text" in out:
+        out["text"] = _clip_swarm_text(out.get("text"), SWARM_RESPONSE_TEXT_LIMIT)
+    return out
+
 
 class SwarmMixin:
     """Swarm operations for SessionManager: members, board, DMs, wakeups, lifecycle."""
@@ -349,13 +369,17 @@ class SwarmMixin:
     def swarm_board(
         self,
         swarm_id: str,
-        limit: int = 50,
+        limit: int = SWARM_RESPONSE_LIMIT,
         director: str | None = None,
         scope: str | None = None,
     ) -> dict[str, Any]:
         swarm = self._swarm(swarm_id)
         self._require_swarm_access(swarm, director, scope)
-        posts = self.swarm_store.board(swarm, limit)
+        posts = [
+            _compact_swarm_item(post)
+            for post in self.swarm_store.board(swarm, limit)
+            if isinstance(post, dict)
+        ]
         return {
             "swarm_id": swarm.get("id"),
             "count": len(posts),
@@ -367,7 +391,7 @@ class SwarmMixin:
         self,
         swarm_id: str,
         ack: bool = False,
-        limit: int = 50,
+        limit: int = SWARM_RESPONSE_LIMIT,
         director: str | None = None,
         scope: str | None = None,
         trusted: bool = False,
@@ -376,7 +400,11 @@ class SwarmMixin:
         # Reading is widened by scope; marking read is a change, so it needs
         # ownership (or the trusted user path).
         self._require_swarm_access(swarm, director, scope, write=ack, trusted=trusted)
-        messages = self.swarm_store.inbox(swarm, "director", limit, mark_read=ack)
+        messages = [
+            _compact_swarm_item(message)
+            for message in self.swarm_store.inbox(swarm, "director", limit, mark_read=ack)
+            if isinstance(message, dict)
+        ]
         return {
             "swarm_id": swarm.get("id"),
             "count": len(messages),
@@ -403,7 +431,7 @@ class SwarmMixin:
         post = self.swarm_store.post(swarm, "director", text)
         return {
             "swarm_id": swarm.get("id"),
-            "post": post,
+            "post": _compact_swarm_item(post),
             "summary": f"Posted to the board of swarm '{swarm.get('name')}'",
         }
 
@@ -439,7 +467,7 @@ class SwarmMixin:
         woken = await self._swarm_wake(swarm, member, message, session, trusted=trusted)
         return {
             "swarm_id": swarm.get("id"),
-            "message": message,
+            "message": _compact_swarm_item(message),
             "session_id": session_id,
             "woken": woken,
             "summary": (
@@ -475,7 +503,12 @@ class SwarmMixin:
             ),
         }
 
-    def _swarm_context_block(self, swarm: dict[str, Any], cwd: str = "", limit: int = 8) -> str:
+    def _swarm_context_block(
+        self,
+        swarm: dict[str, Any],
+        cwd: str = "",
+        limit: int = SWARM_WAKE_CONTEXT_POSTS,
+    ) -> str:
         """Recent board posts for the wake prompt, minus anything the policy screen rejects.
 
         The screen is the same one a director prompt goes through, including
@@ -490,7 +523,9 @@ class SwarmMixin:
             if text and self._evaluate_prompt(text, cwd).action == "pause":
                 withheld += 1
                 continue
-            kept.append(f"[{post.get('author')}] {text}")
+            kept.append(
+                f"[{post.get('author')}] {_clip_swarm_text(text, SWARM_WAKE_CONTEXT_CHARS)}"
+            )
         if not kept:
             return ""
         block = "Recent board posts:\n" + "\n".join(kept)

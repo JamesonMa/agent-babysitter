@@ -1,4 +1,4 @@
-# Agent Babysitter — Project TODO (v2.1.0 status)
+# Agent Babysitter — Project TODO (v2.1.1 status)
 
 Legend: `[x]` shipped & tested, `[~]` partially shipped, `[ ]` deferred.
 
@@ -54,13 +54,13 @@ Legend: `[x]` shipped & tested, `[~]` partially shipped, `[ ]` deferred.
 - [x] `scripts/install_agents.py` cross-agent installer: auto-detect, per-agent MCP config formats (JSON `mcpServers`, OpenCode, Codex TOML blocks, Zed context_servers, Claude plugin), skill copies, idempotent merges, `--list`, `--dry-run`, `--doctor` (MCP handshake verification).
 - [x] Thin `install.ps1` (PowerShell switch mapping incl. legacy `-Claude`) and `install.sh` wrappers.
 - [x] README rewritten with all install targets, model policy, updater, custom providers, board features.
-- [x] Plugin manifests in sync with `VERSION` (2.1.0) — Antigravity `plugin.json` and Claude Code `.claude-plugin/plugin.json` + `marketplace.json`.
+- [x] Plugin manifests in sync with `VERSION` (2.1.1) — Antigravity `plugin.json` and Claude Code `.claude-plugin/plugin.json` + `marketplace.json`.
 
 ## 6. Testing — DONE
 - [x] `tests/test_babysitter.py` — 38 tests (policy, modes, daemon, MCP e2e).
-- [x] `tests/test_v2.py` — 157 tests (routing, providers, updater, inbox/webhook, stress 120 tasks, installer all agents/doctor, board assets/contrast, swarms, MCP config scopes).
+- [x] `tests/test_v2.py` — 158 tests (routing, providers, updater, inbox/webhook, stress 120 tasks, installer all agents/doctor, board assets/contrast, swarms, MCP config scopes).
 - [x] `tests/test_swarm_http.py` — 3 tests (worker CLI over the real daemon HTTP surface).
-- [x] Node tests — 38 tests (`state.test.mjs`, `daemon_api.test.mjs`, `board_v2.test.mjs`, `swarm_panel.test.mjs`). Total: 236 tests (38 + 157 + 3 + 38).
+- [x] Node tests — 38 tests (`state.test.mjs`, `daemon_api.test.mjs`, `board_v2.test.mjs`, `swarm_panel.test.mjs`). Total: 237 tests (38 + 158 + 3 + 38).
 - [x] Repeated full runs green; compile/syntax checks green.
 - [x] Real browser verification of the board via headless Chrome (light/dark at-rest computed styles, screenshots, theme persistence, keyboard nav, approve, update install, logs, legend, search).
 
@@ -115,3 +115,11 @@ Legend: `[x]` shipped & tested, `[~]` partially shipped, `[ ]` deferred.
 - Moonshot: `kimi-k3.2-flash` (Dec 22, Kimi Code; public API ramp in progress) added to known siblings; API-served tier defaults stay `kimi-k3.1-pro`.
 - MiMo: `mimo-auto` added to known ids; verified `--session` resume support added to the adapter (resumable in swarms again).
 - OpenCode: install hint updated from the stale `opencode-ai` package to `@opencode/cli` (providers.py, installer, board fallback, README).
+
+## 12. v2.1.1 — token-cost cuts (Dec 30, 2026)
+- Compact JSON tool responses in `server/babysitter_mcp.py` (`summary` still first; no indentation) — ~20–35% smaller responses.
+- Slim `babysitter_providers` default: compact per-provider rows (~6 KB compact vs ~72 KB before, ~90% smaller); full modes/flags/known models/install hints with `provider=`, or full list with `probe=true`.
+- Trimmed MCP tool schemas (~19.8 KB → ~13.5 KB, ~32% smaller) and shortened both `SKILL.md` copies (~8.3 KB → ~4.9 KB, ~41% smaller).
+- Log responses now default to 20 events and clip each event's text to 500 chars; swarm `board`/`inbox` default to 10 items and clip text to 1000 chars; wake context includes up to 5 posts clipped to 800 chars. Full text stays on disk.
+- Refactor: `SessionManager` split into mixins (`swarm_ops`, `approval_ops`, `config_ops`, `session_ops`, `tool_api`, `records`); Swarm UI split into `sidecars/board/swarm_panel.js`.
+- Tests: 237 (38 + 158 + 3 Python, 38 Node), all passing.

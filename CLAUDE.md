@@ -83,6 +83,6 @@ python server/updater.py apply --force
 
 ## Workflow expectations
 
-- Run the test suites above after backend/provider/board changes; current expected totals: `test_babysitter.py` 38, `test_v2.py` 157, `test_swarm_http.py` 3, Node 38 (236 total); content-edit docs check only.
+- Run the test suites above after backend/provider/board changes; current expected totals: `test_babysitter.py` 38, `test_v2.py` 158, `test_swarm_http.py` 3, Node 38 (237 total); content-edit docs check only.
 - Keep changes focused; do not install external packages or modify the user's agent configs unless asked.
 - Do not commit generated state, local `.claude/` settings, or the unrelated `.ppt` file (gitignored).

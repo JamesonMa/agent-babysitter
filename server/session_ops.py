@@ -10,6 +10,17 @@ from typing import Any
 import providers
 from records import _compact_session, _counts_line, _session_line, _utc_now
 
+LOG_EVENT_TEXT_LIMIT = 500
+
+
+def _clip_log_event(event: dict[str, Any], limit: int = LOG_EVENT_TEXT_LIMIT) -> dict[str, Any]:
+    """Clip one log event's text so a tool response cannot balloon."""
+    out = dict(event)
+    text = out.get("text")
+    if isinstance(text, str) and len(text) > limit:
+        out["text"] = text[:limit].rstrip() + f"… (+{len(text) - limit} chars clipped)"
+    return out
+
 
 class SessionOpsMixin:
     """Status, logs, wait, stop, and inbox operations."""
@@ -67,7 +78,7 @@ class SessionOpsMixin:
         self,
         session_id: str | None = None,
         external_log_path: str | None = None,
-        tail: int = 40,
+        tail: int = 20,
         director: str | None = None,
         scope: str | None = None,
     ) -> dict[str, Any]:
@@ -79,6 +90,7 @@ class SessionOpsMixin:
                     "(use babysitter_discover to find log paths)."
                 )
             events = providers.read_external_log_tail(external_log_path, tail=tail)
+            events = [_clip_log_event(ev) for ev in events if isinstance(ev, dict)]
             return {
                 "external_log_path": external_log_path,
                 "summary": f"Read {len(events)} event(s) from {external_log_path}",
@@ -115,9 +127,10 @@ class SessionOpsMixin:
             if not raw:
                 continue
             try:
-                events.append(json.loads(raw))
+                parsed = json.loads(raw)
+                events.append(_clip_log_event(parsed) if isinstance(parsed, dict) else {"kind": "raw", "text": raw})
             except json.JSONDecodeError:
-                events.append({"kind": "raw", "text": raw})
+                events.append(_clip_log_event({"kind": "raw", "text": raw}))
         kinds: dict[str, int] = {}
         for ev in events:
             kind = str(ev.get("kind", "unknown"))

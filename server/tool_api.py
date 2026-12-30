@@ -110,7 +110,7 @@ class ToolApiMixin:
             return self.logs(
                 session_id=args.get("session_id"),
                 external_log_path=args.get("external_log_path"),
-                tail=int(args.get("tail", 40)),
+                tail=int(args.get("tail", 20)),
                 director=director,
                 scope=scope,
             )
@@ -183,7 +183,7 @@ class ToolApiMixin:
             if action == "board":
                 return self.swarm_board(
                     swarm_id,
-                    limit=int(args.get("limit", 50)),
+                    limit=int(args.get("limit", 10)),
                     director=director,
                     scope=scope,
                 )
@@ -191,7 +191,7 @@ class ToolApiMixin:
                 return self.swarm_inbox(
                     swarm_id,
                     ack=bool(args.get("ack", False)),
-                    limit=int(args.get("limit", 50)),
+                    limit=int(args.get("limit", 10)),
                     director=director,
                     scope=scope,
                 )
@@ -309,14 +309,14 @@ class ToolApiMixin:
         if name == "swarm_board":
             return self.swarm_board(
                 str(args["swarm_id"]),
-                limit=int(args.get("limit", 50)),
+                limit=int(args.get("limit", 10)),
                 scope="all",
             )
         if name == "swarm_inbox":
             return self.swarm_inbox(
                 str(args["swarm_id"]),
                 ack=bool(args.get("ack", False)),
-                limit=int(args.get("limit", 50)),
+                limit=int(args.get("limit", 10)),
                 scope="all",
                 trusted=True,
             )

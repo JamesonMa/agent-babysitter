@@ -1771,6 +1771,14 @@ class McpV2Tests(unittest.TestCase):
         for name in ("kimi", "cursor", "chatgpt", "agy", "custom provider"):
             self.assertIn(name, provider_desc)
         self.assertNotIn("enum", spawn["inputSchema"]["properties"]["provider"])
+        # Schemas are trimmed to keep the per-session tool-definition tax small.
+        self.assertLess(len(provider_desc), 300)
+        self.assertLess(len(json.dumps(tools, ensure_ascii=False)), 16000)
+        # Tool responses are compact JSON with the summary first.
+        raw = self.client.request("tools/call", {"name": "babysitter_status", "arguments": {}})
+        text = raw["result"]["content"][0]["text"]
+        self.assertTrue(text.startswith('{"summary":'), text[:60])
+        self.assertNotIn("\n", text)
         self.assertIn("tier", tools["babysitter_send"]["inputSchema"]["properties"])
         self.assertIn("model_policy", tools["babysitter_config"]["inputSchema"]["properties"])
         self.assertIn("director_defaults", tools["babysitter_config"]["inputSchema"]["properties"])
@@ -1789,10 +1797,12 @@ class McpV2Tests(unittest.TestCase):
         self.assertIn("supported", res["summary"])
         row = next(p for p in res["providers"] if p["provider"] == "minimax")
         self.assertEqual(row["models"]["tiers"]["cheap"], "MiniMax-M3.1-Flash")
-        self.assertIn("MiniMax-M3.1-Flash", row["models"]["known"])
-        row = next(p for p in res["providers"] if p["provider"] == "claude")
-        self.assertIn("models", row)
-        self.assertIn("known", row["models"])
+        # The all-providers list is slim; full metadata needs provider=.
+        self.assertNotIn("known", row["models"])
+        self.assertNotIn("mode_flags", row)
+        self.assertNotIn("install_hint", row)
+        detail = self.client.call_tool("babysitter_providers", {"provider": "minimax", "probe": False})
+        self.assertIn("MiniMax-M3.1-Flash", detail["provider"]["models"]["known"])
         one = self.client.call_tool("babysitter_providers", {"provider": "cursor", "probe": False})
         self.assertEqual(one["provider"]["provider"], "cursor")
         self.assertIn("Cursor", one["provider"]["display_name"])
@@ -2951,6 +2961,48 @@ class SwarmTests(unittest.TestCase):
             board = m.swarm_board(swarm_id, director="claude")
             texts = [p["text"] for p in board["posts"]]
             self.assertIn("found it", texts)
+            await m.shutdown()
+
+        asyncio.run(main())
+
+    def test_token_cost_caps_clip_logs_and_swarm_text(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            res = await self._make_swarm(m)
+            swarm_id = res["swarm_id"]
+            token = m.swarm_store.token_for(swarm_id, "m0")
+
+            # Long board posts and DMs stay complete on disk but are clipped
+            # and limited in director-facing responses.
+            long_text = "x" * 3000
+            for i in range(12):
+                await m.swarm_call(token, "board_post", {"text": f"post-{i} " + long_text})
+            board = m.swarm_board(swarm_id, director="claude")
+            self.assertLessEqual(board["count"], 10)
+            self.assertLessEqual(len(board["posts"][0]["text"]), 1000 + 60)
+            self.assertIn("chars clipped", board["posts"][0]["text"])
+            stored = m.swarm_store.find(swarm_id)["board"][-1]["text"]
+            self.assertGreater(len(stored), 2000)
+
+            await m.swarm_call(token, "dm_send", {"to": "director", "text": "dm " + long_text})
+            inbox = m.swarm_inbox(swarm_id, director="claude")
+            self.assertLessEqual(len(inbox["messages"][0]["text"]), 1000 + 60)
+            self.assertGreater(len(m.swarm_store.find(swarm_id)["dms"][-1]["text"]), 2000)
+
+            # Wake context only injects the last few posts, each clipped.
+            context = m._swarm_context_block(m.swarm_store.find(swarm_id))
+            self.assertLessEqual(context.count("[m0]"), 5)
+            self.assertIn("chars clipped", context)
+            self.assertLess(len(context), 5 * (800 + 80))
+
+            # Log responses clip long event text and default to a shorter tail.
+            sid = res["members"][0]["session_id"]
+            for i in range(25):
+                m._append_log(sid, {"kind": "assistant", "text": f"ev-{i} " + "y" * 1500})
+            logs = m.logs(session_id=sid, director="claude")
+            self.assertEqual(len(logs["events"]), 20)
+            self.assertLessEqual(len(logs["events"][-1]["text"]), 500 + 60)
+            self.assertIn("chars clipped", logs["events"][-1]["text"])
             await m.shutdown()
 
         asyncio.run(main())

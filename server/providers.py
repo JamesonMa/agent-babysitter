@@ -1509,16 +1509,33 @@ def provider_info(
     }
 
 
+def _slim_provider_row(info: dict[str, Any]) -> dict[str, Any]:
+    """Token-light provider row for the all-providers list."""
+    models = info.get("models") if isinstance(info.get("models"), dict) else {}
+    return {
+        "provider": info.get("provider"),
+        "display_name": info.get("display_name"),
+        "installed": bool(info.get("installed")),
+        "version": info.get("version"),
+        "detected_backend": info.get("detected_backend"),
+        "detected_model": info.get("detected_model"),
+        "models": {"tiers": models.get("tiers") or {}},
+    }
+
+
 def list_providers(
     probe: bool = True,
     provider: str | None = None,
     policy: dict[str, Any] | None = None,
     discover: bool | None = None,
+    detailed: bool | None = None,
 ) -> dict[str, Any]:
     """Summary of all supported providers, or one provider in detail.
 
-    With ``probe``/``discover`` enabled, Codex's live model catalog
-    (``codex debug models``) is included in its models metadata.
+    The all-providers list is slim by default; pass ``detailed=True`` (or
+    ``probe=True``) for full metadata. With ``probe``/``discover`` enabled,
+    Codex's live model catalog (``codex debug models``) is included in its
+    models metadata. Passing ``provider`` always returns full details.
     """
     if discover is None:
         discover = probe
@@ -1537,9 +1554,12 @@ def list_providers(
         summary += f"; missing: {', '.join(i['provider'] for i in missing[:8])}"
         if len(missing) > 8:
             summary += f" (+{len(missing) - 8} more)"
+        summary += "; pass provider= for details"
+    full = bool(probe) if detailed is None else bool(detailed)
+    rows = infos if full else [_slim_provider_row(i) for i in infos]
     return {
         "summary": summary,
         "count": len(infos),
         "installed_count": len(installed),
-        "providers": infos,
+        "providers": rows,
     }

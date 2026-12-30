@@ -2,7 +2,7 @@
 
 [![Release](https://img.shields.io/github/v/release/JamesonMa/agent-babysitter?label=release)](https://github.com/JamesonMa/agent-babysitter/releases/latest)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-2.1.0-blue.svg)](VERSION)
+[![Version](https://img.shields.io/badge/version-2.1.1-blue.svg)](VERSION)
 [![Python](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/)
 [![Node](https://img.shields.io/badge/node-20%2B-339933.svg)](https://nodejs.org/)
 
@@ -218,7 +218,7 @@ Every id below is the exact string the vendor's API expects.
 | `xai` | `grok-4.3` | `grok-4.6` | `grok-4.7` |
 | `openrouter` / `local` / `unknown` | — (CLI default) | — (CLI default) | — |
 
-Known sibling ids (e.g. `claude-opus-5-6`, `claude-mythos-5-2`, `gpt-6.2-astra`, `MiniMax-M4-Highspeed`, `kimi-k3.2-flash`, `glm-5.3-flashx`, `qwen3.8-max`, `grok-4.5`) are listed per provider by `babysitter_providers`.
+Known sibling ids (e.g. `claude-opus-5-6`, `claude-mythos-5-2`, `gpt-6.2-astra`, `MiniMax-M4-Highspeed`, `kimi-k3.2-flash`, `glm-5.3-flashx`, `qwen3.8-max`, `grok-4.5`) are listed per provider by `babysitter_providers` with `provider=<name>`.
 
 Recent lineup changes: **GPT-6.3 Astra** (`gpt-6.3-astra`) released Dec 11, 2026 supersedes GPT-6.2 Astra as OpenAI's frontier model; **Gemini Helium** (`gemini-helium`) released Dec 18, 2026 replaces `gemini-4-hydrogen` as Google's cheap tier, and `gemini-4-argon` was retired Dec 15, 2026 (auto-routes to `gemini-4-carbon`). Claude **Opus 5.6** and **Sonnet 5.6** shipped Dec 21, 2026 at 5.5 prices; Kimi **K3.2 Flash** (`kimi-k3.2-flash`) launched Dec 22, 2026 (available in Kimi Code; public API ramp in progress).
 
@@ -325,15 +325,15 @@ Both talk to the same daemon, but their workers are isolated:
 | `babysitter_status` | Instant snapshot of sessions, slots, counts, model/backend/tier/director. |
 | `babysitter_inbox` | **Non-blocking** list of completed/failed/approval-needed sessions; `ack: true` clears the returned page. |
 | `babysitter_wait` | Opt-in blocking wait only (never used by default). |
-| `babysitter_logs` | Last N parsed events from a session or an external JSONL log inside a known session store. |
+| `babysitter_logs` | Last N parsed events (default 20; each text clipped to 500 chars) from a session or an external JSONL log inside a known session store. |
 | `babysitter_discover` | Discover existing sessions across agent session stores. |
 | `babysitter_stop` | Stop one session or all active sessions (scoped to director). |
 | `babysitter_approvals` | List pending or decided risky approvals. |
 | `babysitter_decide` | Approve/deny a pending approval (own director only; cross-director always refused). |
 | `babysitter_config` | Update concurrency, default models/modes, `model_policy`, webhook, custom providers, policy regexes. Security-sensitive fields require the user path. |
-| `babysitter_providers` | Installed agents, CLI paths, versions, capabilities, modes, **models** (tiers/known/detected/configured), install hints. |
+| `babysitter_providers` | Slim summary of all providers by default (installed, backend/effective model, **model tiers**); pass `provider=<name>` for full CLI path, version, capabilities, modes, known/configured models, and install hints (`probe=true` runs `--version` and Codex's live catalog). |
 | `babysitter_model` | Explain detection (`detect`), routing (`resolve`), or policy (`policy`). |
-| `babysitter_swarm` | Swarm mode: `create` / `list` / `status` / `board` / `inbox` / `dm` / `post` / `stop`. |
+| `babysitter_swarm` | Swarm mode: `create` / `list` / `status` / `board` / `inbox` / `dm` / `post` / `stop` (board/inbox default to 10 items, texts clipped to 1000 chars). |
 | `babysitter_update` | GitHub updates: `check` / `status` (read-only), `apply` (user-confirmed, SHA-256 verified). |
 
 **Non-blocking by design:** the director is instructed never to call `babysitter_wait` unless the user explicitly demands it — use `babysitter_inbox` instead.
@@ -556,7 +556,7 @@ Contributions are welcome — bug reports, provider fixes, docs, and board impro
 ### Repository layout
 
 ```text
-VERSION                         single version source (2.1.0)
+VERSION                         single version source (2.1.1)
 plugin.json / .claude-plugin/   agent manifests (Antigravity plugin.json; Claude Code plugin.json + marketplace.json)
 SKILL.md / skills/babysitter/   director playbooks (non-blocking, routing, model rules)
 CLAUDE.md                       contributor/agent engineering guide
@@ -588,11 +588,11 @@ tests/                          Python + Node test suites
 
 ### Running tests
 
-236 tests (Python 3.13 / Node 24):
+237 tests (Python 3.13 / Node 24):
 
 ```bash
 python tests/test_babysitter.py     # 38 tests: policy, modes, daemon, MCP e2e
-python tests/test_v2.py             # 157 tests: providers/models, updater security, director scoping, inbox, installer, board assets, swarms
+python tests/test_v2.py             # 158 tests: providers/models, updater security, director scoping, inbox, installer, board assets, swarms
 python tests/test_swarm_http.py     # 3 tests: worker CLI over the real daemon HTTP surface
 node --test sidecars/board/state.test.mjs sidecars/board/daemon_api.test.mjs sidecars/board/board_v2.test.mjs sidecars/board/swarm_panel.test.mjs   # 38 tests
 ```

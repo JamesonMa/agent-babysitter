@@ -41,25 +41,22 @@ def _read_version() -> str:
 SERVER_VERSION = _read_version()
 MODE_ENUM = ["default", "plan", "manual", "edits", "auto"]
 TIER_ENUM = list(models.TIERS)
-PROVIDER_ENUM = list(providers.SUPPORTED_PROVIDERS) + sorted(providers._ALIASES.keys())
 PROVIDER_DESC = (
-    "Provider name or alias (one of: " + ", ".join(dict.fromkeys(PROVIDER_ENUM)) + "; "
-    "custom provider names configured via custom_providers are also accepted)."
+    "Provider name or alias, e.g. claude, codex (alias chatgpt), opencode, kimi, minimax, "
+    "gemini, cursor, agy, mock; a custom provider name is also accepted. "
+    "Full list: babysitter_providers."
 )
+SCOPE_DESC = "Director scope: 'mine' (default) or 'all'."
 
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "babysitter_spawn",
         "description": (
-            "Fire-and-forget: spawn one or a batch of headless coding-agent sessions across any "
-            "supported provider (Claude Code, Codex, OpenCode, Kimi Code, ChatGPT, MiniMax Code, "
-            "Pi/Oh My Pi, Hermes, OpenClaw, GitHub Copilot CLI, Cursor CLI, Antigravity, Gemini, "
-            "Qwen, Aider, Crush, Goose, Amp, Droid, Cline, Continue, and more). Returns "
-            "IMMEDIATELY with session IDs — report the IDs and return control; never wait for "
-            "workers. Omit `model` to apply the cost-aware routing policy (DeepSeek -> "
-            "deepseek-flash, MiniMax -> MiniMax-M3.1-Flash, cheap tier by default). Use `tier` to "
-            "request cheap/standard/frontier; frontier work stays with the director unless "
-            "model_policy.frontier_delegate is enabled."
+            "Fire-and-forget: spawn one or a batch of headless coding-agent sessions across 27 "
+            "supported CLIs. Returns IMMEDIATELY with session IDs — report them and return "
+            "control; never wait. Omit `model` for cost-aware routing (cheap tier by default); "
+            "`tier` is cheap/standard/frontier; frontier stays with the director unless "
+            "frontier_delegate is enabled."
         ),
         "inputSchema": {
             "type": "object",
@@ -73,14 +70,14 @@ TOOLS: list[dict[str, Any]] = [
                             "provider": {"type": "string", "description": PROVIDER_DESC},
                             "prompt": {"type": "string"},
                             "cwd": {"type": "string"},
-                            "model": {"type": "string", "description": "Explicit model override; bypasses routing rules."},
+                            "model": {"type": "string", "description": "Override; bypasses routing."},
                             "effort": {"type": "string"},
                             "name": {"type": "string"},
-                            "tier": {"type": "string", "enum": TIER_ENUM, "description": "Task tier for automatic model routing."},
+                            "tier": {"type": "string", "enum": TIER_ENUM, "description": "Routing tier."},
                             "mode": {
                                 "type": "string",
                                 "enum": MODE_ENUM,
-                                "description": "Permission mode for this session's turns.",
+                                "description": "Permission mode.",
                             },
                         },
                         "required": ["provider", "prompt"],
@@ -89,14 +86,14 @@ TOOLS: list[dict[str, Any]] = [
                 "provider": {"type": "string", "description": PROVIDER_DESC},
                 "prompt": {"type": "string"},
                 "cwd": {"type": "string"},
-                "model": {"type": "string", "description": "Explicit model override; bypasses routing rules."},
+                "model": {"type": "string", "description": "Override; bypasses routing."},
                 "effort": {"type": "string"},
                 "name": {"type": "string"},
-                "tier": {"type": "string", "enum": TIER_ENUM, "description": "Task tier for automatic model routing."},
+                "tier": {"type": "string", "enum": TIER_ENUM, "description": "Routing tier."},
                 "mode": {
                     "type": "string",
                     "enum": MODE_ENUM,
-                    "description": "Permission mode for this session's turns.",
+                    "description": "Permission mode.",
                 },
             },
         },
@@ -122,7 +119,7 @@ TOOLS: list[dict[str, Any]] = [
                 "mode": {
                     "type": "string",
                     "enum": MODE_ENUM,
-                    "description": "Permission mode to run this turn in.",
+                    "description": "Permission mode for this turn.",
                 },
             },
             "required": ["prompt"],
@@ -134,7 +131,7 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "scope": {"type": "string", "enum": ["mine", "all"], "description": "Director scope: 'mine' (default) only sessions owned by this director (BABYSITTER_DIRECTOR); 'all' shows every director's sessions."},
+                "scope": {"type": "string", "enum": ["mine", "all"], "description": SCOPE_DESC},
                 "session_id": {"type": "string"},
                 "model": {"type": "string"},
                 "effort": {"type": "string"},
@@ -152,7 +149,7 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "scope": {"type": "string", "enum": ["mine", "all"], "description": "Director scope: 'mine' (default) only sessions owned by this director (BABYSITTER_DIRECTOR); 'all' shows every director's sessions."},
+                "scope": {"type": "string", "enum": ["mine", "all"], "description": SCOPE_DESC},
                 "session_id": {"type": "string"},
                 "mode": {"type": "string", "enum": MODE_ENUM},
                 "prompt": {
@@ -166,15 +163,14 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "babysitter_status",
         "description": (
-            "Instant snapshot of sessions, counts, slots, and metadata (model/backend/tier/director). "
-            "Scoped to this director (BABYSITTER_DIRECTOR) by default; pass scope='all' for all directors. "
-            "Non-blocking: call once if the user asks for status, or use babysitter_inbox for "
-            "finished/failed work. Do NOT loop this to wait for workers."
+            "Snapshot of sessions, counts, slots, and metadata; scoped to this director "
+            "(scope='all' for all). Non-blocking: call once or use babysitter_inbox; "
+            "do not loop to wait."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "scope": {"type": "string", "enum": ["mine", "all"], "description": "Director scope: 'mine' (default) only sessions owned by this director (BABYSITTER_DIRECTOR); 'all' shows every director's sessions."},
+                "scope": {"type": "string", "enum": ["mine", "all"], "description": SCOPE_DESC},
                 "session_id": {"type": "string"},
                 "provider": {"type": "string", "description": PROVIDER_DESC},
                 "status": {
@@ -196,7 +192,7 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "scope": {"type": "string", "enum": ["mine", "all"], "description": "Director scope: 'mine' (default) only sessions owned by this director (BABYSITTER_DIRECTOR); 'all' shows every director's sessions."},
+                "scope": {"type": "string", "enum": ["mine", "all"], "description": SCOPE_DESC},
                 "ack": {"type": "boolean", "default": False},
                 "limit": {"type": "integer", "default": 50},
             },
@@ -213,7 +209,7 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "scope": {"type": "string", "enum": ["mine", "all"], "description": "Director scope: 'mine' (default) only sessions owned by this director (BABYSITTER_DIRECTOR); 'all' shows every director's sessions."},
+                "scope": {"type": "string", "enum": ["mine", "all"], "description": SCOPE_DESC},
                 "session_ids": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -231,22 +227,22 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "babysitter_logs",
-        "description": "Read the last N parsed events from a managed session or an external JSONL log file.",
+        "description": "Read the last N parsed events (each text clipped to 500 chars) from a managed session or external JSONL log.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "scope": {"type": "string", "enum": ["mine", "all"], "description": "Director scope: 'mine' (default) only sessions owned by this director (BABYSITTER_DIRECTOR); 'all' shows every director's sessions."},
+                "scope": {"type": "string", "enum": ["mine", "all"], "description": SCOPE_DESC},
                 "session_id": {"type": "string"},
                 "external_log_path": {"type": "string"},
-                "tail": {"type": "integer", "default": 40},
+                "tail": {"type": "integer", "default": 20},
             },
         },
     },
     {
         "name": "babysitter_discover",
         "description": (
-            "Discover existing sessions on disk across every supported agent (Claude Code, Codex, "
-            "OpenCode, Kimi, MiniMax, Pi, Hermes, OpenClaw, Copilot CLI, Cursor CLI, Gemini, Qwen, ...)."
+            "Discover existing sessions on disk across every supported agent "
+            "(provider='all' or one provider)."
         ),
         "inputSchema": {
             "type": "object",
@@ -262,7 +258,7 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "scope": {"type": "string", "enum": ["mine", "all"], "description": "Director scope: 'mine' (default) only sessions owned by this director (BABYSITTER_DIRECTOR); 'all' shows every director's sessions."},
+                "scope": {"type": "string", "enum": ["mine", "all"], "description": SCOPE_DESC},
                 "session_id": {"type": "string"},
                 "all": {"type": "boolean", "default": False},
             },
@@ -274,7 +270,7 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "scope": {"type": "string", "enum": ["mine", "all"], "description": "Director scope: 'mine' (default) only sessions owned by this director (BABYSITTER_DIRECTOR); 'all' shows every director's sessions."},
+                "scope": {"type": "string", "enum": ["mine", "all"], "description": SCOPE_DESC},
                 "status": {"type": "string", "enum": ["pending", "approved", "denied", "all"], "default": "pending"},
             },
         },
@@ -285,7 +281,7 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "scope": {"type": "string", "enum": ["mine", "all"], "description": "Director scope: 'mine' (default) only sessions owned by this director (BABYSITTER_DIRECTOR); 'all' shows every director's sessions."},
+                "scope": {"type": "string", "enum": ["mine", "all"], "description": SCOPE_DESC},
                 "approval_id": {"type": "string"},
                 "decision": {"type": "string", "enum": ["approve", "deny"]},
                 "note": {"type": "string"},
@@ -296,9 +292,8 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "babysitter_config",
         "description": (
-            "Get or update max_concurrent, default models/modes, model routing policy "
-            "(auto_route, default_tier, frontier_delegate, frontier_model, catalog), notify "
-            "webhook, custom provider adapters, and custom policy rules."
+            "Get or update max_concurrent, default models/modes, model_policy, webhook, "
+            "custom providers, policy patterns, and turn/swarm limits."
         ),
         "inputSchema": {
             "type": "object",
@@ -308,28 +303,28 @@ TOOLS: list[dict[str, Any]] = [
                 "default_models": {"type": "object"},
                 "default_modes": {
                     "type": "object",
-                    "description": "Default permission mode per provider.",
+                    "description": "Default mode per provider.",
                 },
                 "model_policy": {
                     "type": "object",
-                    "description": "Routing policy overrides: auto_route, default_tier, frontier_delegate, frontier_model (optional delegated-frontier override; defaults to the backend's own frontier model, e.g. MiniMax MiniMax-M4, Anthropic claude-fable-5-2, OpenAI gpt-6.3-astra), deepseek_model, minimax_model, catalog.",
+                    "description": "Routing overrides: auto_route, default_tier, frontier_delegate, frontier_model, deepseek_model, minimax_model, catalog.",
                 },
                 "notify_webhook_url": {"type": "string"},
                 "custom_providers": {
                     "type": "array",
                     "items": {"type": "object"},
-                    "description": "Custom CLI adapters: name, binaries/command, modes, prompt_flag, model_flag, resume_flag, output_args, install_hint.",
+                    "description": "Custom CLI adapters: name, binaries/command, modes, flags, install_hint.",
                 },
-                "update_repo": {"type": "string", "description": "GitHub owner/repo for the auto-updater."},
+                "update_repo": {"type": "string", "description": "GitHub owner/repo for auto-updates."},
                 "update_channel": {"type": "string", "enum": ["stable", "beta"]},
-                "update_auto_check": {"type": "boolean", "description": "Check GitHub for updates on daemon start."},
-                "update_check_interval": {"type": "integer", "description": "Minimum seconds between background update checks (default 86400)."},
-                "max_turns": {"type": "integer", "description": "Optional per-session turn cap guardrail (0 = unlimited)."},
-                "swarm_turn_budget": {"type": "integer", "description": "Total wake-ups allowed across one swarm before it closes (default 40)."},
-                "swarm_idle_timeout": {"type": "integer", "description": "Seconds a swarm may stay quiet before the daemon closes it (default 1800)."},
+                "update_auto_check": {"type": "boolean", "description": "Check GitHub on daemon start."},
+                "update_check_interval": {"type": "integer", "description": "Seconds between update checks (default 86400)."},
+                "max_turns": {"type": "integer", "description": "Per-session turn cap (0 = unlimited)."},
+                "swarm_turn_budget": {"type": "integer", "description": "Swarm wake-up budget (default 40)."},
+                "swarm_idle_timeout": {"type": "integer", "description": "Quiet seconds before a swarm closes (default 1800)."},
                 "director_defaults": {
                     "type": "object",
-                    "description": "Per-director defaults, e.g. {\"claude\": {\"tier\": \"cheap\", \"cwd\": \"C:/repo\", \"max_concurrent\": 4, \"default_mode\": \"edits\"}}. Pass null for a director to clear.",
+                    "description": "Per-director defaults: tier, cwd, default_mode, max_concurrent; null clears.",
                 },
                 "extra_allow_patterns": {"type": "array", "items": {"type": "string"}},
                 "extra_deny_patterns": {"type": "array", "items": {"type": "string"}},
@@ -339,13 +334,10 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "babysitter_providers",
         "description": (
-            "List every supported coding agent with installed status, CLI path, version, "
-            "capabilities, modes, install hint, and detected backend/effective model. "
-            "Each agent's live config files (JSON/JSONC/TOML/YAML, plus CC Switch) are read "
-            "for its backend, effective model, and `models.configured_models` (merged into "
-            "`models.known` alongside the agent's native model ids). "
-            "Pass `provider` for one agent; `probe=true` runs `--version` and, for Codex, "
-            "queries the live model catalog (`codex debug models`) under `models.discovered`."
+            "List supported agents: installed status, detected backend/effective model, and "
+            "model tiers. Default is a slim all-provider summary; pass `provider` for full "
+            "details (modes, flags, known models, install hint). `probe=true` runs `--version` "
+            "and Codex's model catalog."
         ),
         "inputSchema": {
             "type": "object",
@@ -358,13 +350,9 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "babysitter_model",
         "description": (
-            "Explain model detection and cost-aware routing. action='detect' shows the real "
-            "backend/model behind each agent (including CC Switch/proxy redirects); "
-            "action='resolve' returns the model chosen for a provider+tier (DeepSeek -> "
-            "deepseek-flash, MiniMax -> MiniMax-M3.1-Flash; frontier work stays with the director, "
-            "or uses the backend's own frontier model when frontier_delegate is enabled — "
-            "MiniMax-M4, claude-fable-5-2, gpt-6.3-astra, deepseek-v4-pro, ...); "
-            "action='policy' shows the active policy."
+            "Explain model detection and routing. action='detect' (backend/model per agent), "
+            "'resolve' (model for provider+tier), or 'policy' (active policy). "
+            "DeepSeek -> deepseek-flash; MiniMax -> MiniMax-M3.1-Flash."
         ),
         "inputSchema": {
             "type": "object",
@@ -379,36 +367,32 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "babysitter_swarm",
         "description": (
-            "Swarm mode: a group of workers that talk to each other. action='create' spawns "
-            "named members (provider, prompt, role) into a shared swarm with a board and "
-            "1-to-1 messaging; returns immediately with the swarm id and session ids. "
-            "action='board' reads the shared board, 'inbox' reads messages addressed to the "
-            "director, 'dm' messages a member (which wakes it for another turn), 'post' adds a "
-            "board note, 'status' shows members and remaining turn budget, 'list' shows your "
-            "swarms, 'stop' closes a swarm. Members keep talking in the background — check the "
-            "board later instead of waiting."
+            "Swarm mode: named workers share a board and DM each other. Actions: create "
+            "(members: name/provider/prompt/role; returns swarm and session ids immediately), "
+            "list, status, board, inbox, dm (wakes recipient), post (passive), stop. "
+            "Check the board later instead of waiting."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "scope": {"type": "string", "enum": ["mine", "all"], "description": "Director scope: 'mine' (default) only swarms owned by this director (BABYSITTER_DIRECTOR); 'all' shows every director's swarms."},
+                "scope": {"type": "string", "enum": ["mine", "all"], "description": SCOPE_DESC},
                 "action": {
                     "type": "string",
                     "enum": ["create", "list", "status", "board", "inbox", "dm", "post", "stop"],
                     "default": "list",
                 },
-                "swarm_id": {"type": "string", "description": "Which swarm. Required for every action except 'create' and 'list'."},
-                "name": {"type": "string", "description": "Swarm name (action='create')."},
+                "swarm_id": {"type": "string", "description": "Swarm id (all actions except create/list)."},
+                "name": {"type": "string", "description": "Swarm name."},
                 "members": {
                     "type": "array",
-                    "description": "Swarm members (action='create'). Each needs a name, a provider and a prompt.",
+                    "description": "Members for create: name, provider, prompt, optional role/cwd/model/effort/tier/mode.",
                     "items": {
                         "type": "object",
                         "properties": {
-                            "name": {"type": "string", "description": "Short handle peers use to address this member (e.g. 'reviewer')."},
+                            "name": {"type": "string", "description": "Short handle (e.g. reviewer)."},
                             "provider": {"type": "string", "description": PROVIDER_DESC},
-                            "prompt": {"type": "string", "description": "This member's task."},
-                            "role": {"type": "string", "description": "What this member does (e.g. 'researcher'). Shown to its peers."},
+                            "prompt": {"type": "string", "description": "Task for this member."},
+                            "role": {"type": "string", "description": "Role shown to peers."},
                             "cwd": {"type": "string"},
                             "model": {"type": "string"},
                             "effort": {"type": "string"},
@@ -418,11 +402,11 @@ TOOLS: list[dict[str, Any]] = [
                         "required": ["name", "provider", "prompt"],
                     },
                 },
-                "to": {"type": "string", "description": "Member name to message (action='dm')."},
-                "text": {"type": "string", "description": "Message text (action='dm' and action='post')."},
-                "limit": {"type": "integer", "default": 50, "description": "How many posts or messages to return."},
-                "ack": {"type": "boolean", "default": False, "description": "Mark the director's messages as read (action='inbox')."},
-                "turn_budget": {"type": "integer", "description": "Total wake-ups allowed across the swarm (action='create')."},
+                "to": {"type": "string", "description": "Member to message."},
+                "text": {"type": "string", "description": "Message text."},
+                "limit": {"type": "integer", "default": 10, "description": "Max posts/messages (text clipped to 1000 chars)."},
+                "ack": {"type": "boolean", "default": False, "description": "Mark director messages read."},
+                "turn_budget": {"type": "integer", "description": "Total wake-ups for the swarm."},
             },
             "required": ["action"],
         },
@@ -430,10 +414,9 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "babysitter_update",
         "description": (
-            "GitHub auto-updater. action='check' compares the local VERSION with GitHub Releases; "
-            "action='apply' downloads, verifies checksum when published, atomically swaps files "
-            "(preserving state/), rolls back on failure, and restarts the daemon; action='status' "
-            "reports the current version and last check."
+            "GitHub auto-updater: check compares VERSION with releases; apply verifies sha256, "
+            "swaps files preserving state/, and restarts the daemon; status reports version "
+            "and last check."
         ),
         "inputSchema": {
             "type": "object",
@@ -588,12 +571,13 @@ class DaemonClient:
 
 
 def _render(data: Any) -> str:
-    """Render a tool payload with its one-line summary first."""
+    """Render a tool payload compactly with its one-line summary first."""
     if isinstance(data, dict) and "summary" in data:
-        ordered = {"summary": data.pop("summary")}
-        ordered.update(data)
-        data = ordered
-    return json.dumps(data, indent=2, ensure_ascii=False)
+        data = {
+            "summary": data["summary"],
+            **{k: v for k, v in data.items() if k != "summary"},
+        }
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
 
 
 def _error_text(exc: Exception) -> str:
