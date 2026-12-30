@@ -31,6 +31,9 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
 EXCLUDES = {".git", "state", "__pycache__", "node_modules", ".pytest_cache", ".claude"}
 EXCLUDE_SUFFIXES = {".pyc", ".pyo", ".ppt", ".pptx"}
+# Per-agent MCP config files are merged into the user's existing file, never
+# copied from this repo or removed as stale during a tree install.
+PRESERVE_TREE_FILES = {".mcp.json", "mcp_config.json"}
 
 MASTER_DIR_NAME = ".agent-babysitter"
 SKILL_MAX = 40
@@ -405,7 +408,7 @@ def _overlay_dir(src_dir: Path, dest_dir: Path, written: list[str]) -> None:
     dest_dir.mkdir(parents=True, exist_ok=True)
     wanted: set[str] = set()
     for entry in src_dir.iterdir():
-        if entry.name in EXCLUDES or entry.name in ("__pycache__", "node_modules", ".git"):
+        if entry.name in EXCLUDES or entry.name in PRESERVE_TREE_FILES or entry.name in ("__pycache__", "node_modules", ".git"):
             continue
         if entry.is_dir():
             _overlay_dir(entry, dest_dir / entry.name, written)
@@ -418,7 +421,7 @@ def _overlay_dir(src_dir: Path, dest_dir: Path, written: list[str]) -> None:
             wanted.add(entry.name)
     # Best-effort removal of stale files (skip anything locked by a running host).
     for existing in list(dest_dir.iterdir()):
-        if existing.name in EXCLUDES or existing.name in wanted:
+        if existing.name in EXCLUDES or existing.name in PRESERVE_TREE_FILES or existing.name in wanted:
             continue
         try:
             if existing.is_dir():
@@ -437,7 +440,7 @@ def _copy_tree(src: Path, dest: Path, dry_run: bool = False) -> list[str]:
     dest.mkdir(parents=True, exist_ok=True)
     wanted: set[str] = set()
     for entry in src.iterdir():
-        if entry.name in EXCLUDES:
+        if entry.name in EXCLUDES or entry.name in PRESERVE_TREE_FILES:
             continue
         target = dest / entry.name
         if entry.is_dir():
@@ -450,7 +453,7 @@ def _copy_tree(src: Path, dest: Path, dry_run: bool = False) -> list[str]:
             written.append(str(target))
             wanted.add(entry.name)
     for existing in list(dest.iterdir()):
-        if existing.name in EXCLUDES or existing.name in wanted:
+        if existing.name in EXCLUDES or existing.name in PRESERVE_TREE_FILES or existing.name in wanted:
             continue
         try:
             if existing.is_dir():
@@ -548,10 +551,31 @@ def _strip_jsonc(text: str) -> str:
                 i += 1
             i += 2
             continue
+        if c == ",":
+            # Drop a trailing comma only when the next token (skipping
+            # whitespace and comments) closes an object or array. Doing this
+            # in the scanner keeps commas inside quoted strings untouched.
+            j = i + 1
+            while j < n:
+                while j < n and text[j] in " \t\r\n":
+                    j += 1
+                if text.startswith("//", j):
+                    while j < n and text[j] not in "\r\n":
+                        j += 1
+                    continue
+                if text.startswith("/*", j):
+                    j += 2
+                    while j + 1 < n and not (text[j] == "*" and text[j + 1] == "/"):
+                        j += 1
+                    j = min(n, j + 2)
+                    continue
+                break
+            if j < n and text[j] in "}]":
+                i += 1
+                continue
         out.append(c)
         i += 1
-    cleaned = "".join(out)
-    return re.sub(r",\s*([}\]])", r"\1", cleaned)
+    return "".join(out)
 
 
 def _read_json_for_merge(path: Path, jsonc: bool = False) -> dict[str, Any]:
@@ -668,23 +692,32 @@ def _strip_agent_babysitter_toml(text: str) -> str:
     i = 0
     n = len(lines)
 
-    def is_header(line: str) -> bool:
+    def header_token(line: str) -> str:
         s = line.strip()
-        return s.startswith("[") and s.endswith("]")
+        m = re.match(r"^\[{1,2}[^\]\r\n]+\]{1,2}", s)
+        return m.group(0) if m else ""
+
+    def is_header(line: str) -> bool:
+        return bool(header_token(line))
 
     def is_ab_header(line: str) -> bool:
-        s = line.strip()
-        return s == "[mcp_servers.agent-babysitter]" or s.startswith("[mcp_servers.agent-babysitter.")
+        token = header_token(line)
+        return token == "[mcp_servers.agent-babysitter]" or token.startswith(
+            "[mcp_servers.agent-babysitter."
+        )
 
     while i < n:
         line = lines[i]
         stripped = line.strip()
         if stripped == "# agent-babysitter:start":
-            i += 1
-            while i < n and lines[i].strip() != "# agent-babysitter:end":
-                i += 1
-            if i < n and lines[i].strip() == "# agent-babysitter:end":
-                i += 1
+            j = i + 1
+            while j < n and lines[j].strip() != "# agent-babysitter:end":
+                j += 1
+            if j >= n:
+                raise ValueError(
+                    "unterminated # agent-babysitter:start block; refusing to rewrite"
+                )
+            i = j + 1
             continue
         if stripped == "# agent-babysitter:end":
             i += 1
@@ -731,9 +764,14 @@ def _write_codex_toml(
     existing = ""
     try:
         existing = path.read_text(encoding="utf-8-sig")
-    except OSError:
+    except FileNotFoundError:
         pass
-    base = _strip_agent_babysitter_toml(existing)
+    except OSError as exc:
+        raise SystemExit(f"Cannot read {path}: {exc}")
+    try:
+        base = _strip_agent_babysitter_toml(existing)
+    except ValueError as exc:
+        raise SystemExit(f"Refusing to write {path}: {exc}.")
     new_text = (base + "\n\n" + block) if base else block
     try:
         import tomllib  # type: ignore
@@ -752,19 +790,20 @@ def _write_claude_plugin_config(
     dry_run: bool,
     state_dir: str | None = None,
 ) -> None:
-    cfg = {
-        "mcpServers": {
-            "agent-babysitter": {
-                "command": python_exe,
-                # The default keeps the server launchable when this file is read
-                # outside a plugin scope, where CLAUDE_PLUGIN_ROOT is unset and
-                # a bare ${CLAUDE_PLUGIN_ROOT} would resolve to a literal path.
-                "args": ["${CLAUDE_PLUGIN_ROOT:-.}/server/babysitter_mcp.py"],
-                "env": _env_block("claude", state_dir),
-            }
-        }
+    data = _read_json_for_merge(path)
+    servers = data.get("mcpServers")
+    if not isinstance(servers, dict):
+        servers = {}
+    servers["agent-babysitter"] = {
+        "command": python_exe,
+        # The default keeps the server launchable when this file is read
+        # outside a plugin scope, where CLAUDE_PLUGIN_ROOT is unset and
+        # a bare ${CLAUDE_PLUGIN_ROOT} would resolve to a literal path.
+        "args": ["${CLAUDE_PLUGIN_ROOT:-.}/server/babysitter_mcp.py"],
+        "env": _env_block("claude", state_dir),
     }
-    _write_text(path, json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", dry_run)
+    data["mcpServers"] = servers
+    _write_text(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n", dry_run)
 
 
 def _copy_state_into_shared(src_state: Path, shared_state: Path, dry_run: bool = False) -> None:
@@ -818,6 +857,11 @@ def select_agents(args: argparse.Namespace, home: Path) -> list[str]:
                     )
                 if name not in chosen:
                     chosen.append(name)
+        if not chosen:
+            raise SystemExit(
+                "No agent names were given. Pass at least one --agent name "
+                f"(known: {', '.join(ALL_AGENT_NAMES)})."
+            )
     elif args.claude:
         chosen = ["antigravity", "claude"]
     else:
@@ -957,6 +1001,50 @@ def verify_mcp(python_exe: str, test_script: str, timeout: float = 15.0) -> tupl
         return False, f"MCP handshake failed: {exc}"
 
 
+def _doctor_mcp_entry_problem(fmt: str, cfg_path: Path) -> str:
+    """Return a problem description when an MCP config entry cannot launch us."""
+    if fmt == "toml":
+        try:
+            import tomllib  # type: ignore
+
+            data = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+        except ImportError:
+            text = cfg_path.read_text(encoding="utf-8", errors="replace")
+            return "" if "[mcp_servers.agent-babysitter]" in text else "agent-babysitter entry missing in config.toml"
+        except Exception as exc:
+            return f"config.toml is not valid TOML: {exc}"
+        servers = data.get("mcp_servers") if isinstance(data, dict) else {}
+        entry = servers.get("agent-babysitter") if isinstance(servers, dict) else None
+    else:
+        data = _read_json(cfg_path)
+        key = "mcp" if fmt == "opencode" else ("context_servers" if fmt == "zed" else "mcpServers")
+        servers = data.get(key) if isinstance(data.get(key), dict) else {}
+        entry = servers.get("agent-babysitter")
+    if not isinstance(entry, dict):
+        names = {"opencode": "mcp", "zed": "context_servers"}.get(fmt, "mcpServers")
+        return f"agent-babysitter entry missing in {names}"
+    if fmt == "opencode":
+        command = entry.get("command")
+        if not isinstance(command, list) or not command or not all(isinstance(c, str) and c for c in command):
+            return "agent-babysitter command is missing in mcp"
+        args = command[1:]
+    elif fmt == "zed":
+        cmd = entry.get("command") if isinstance(entry.get("command"), dict) else {}
+        if not isinstance(cmd.get("path"), str) or not cmd["path"].strip():
+            return "agent-babysitter command.path is missing in context_servers"
+        args = cmd.get("args")
+    else:
+        if not isinstance(entry.get("command"), str) or not entry["command"].strip():
+            return "agent-babysitter command is missing"
+        args = entry.get("args")
+    if not isinstance(args, list) or not any(
+        isinstance(a, str) and a.replace("\\", "/").endswith("server/babysitter_mcp.py")
+        for a in args
+    ):
+        return "agent-babysitter args do not point at server/babysitter_mcp.py"
+    return ""
+
+
 def doctor(selected: list[str], home: Path, python_exe: str) -> int:
     ok = True
     print(f"Python: {python_exe}")
@@ -964,7 +1052,8 @@ def doctor(selected: list[str], home: Path, python_exe: str) -> int:
     master = _master_dir(home)
     check_script = str(master / "server" / "babysitter_mcp.py")
     master_checked = False
-    if master.is_dir():
+    master_required = any(AGENTS[name]["uses_master"] for name in selected)
+    if master_required or Path(check_script).is_file():
         passed, msg = verify_mcp(python_exe, check_script)
         print(f"[{'OK' if passed else 'FAIL'}] master {master}: {msg}")
         ok = ok and passed
@@ -983,20 +1072,11 @@ def doctor(selected: list[str], home: Path, python_exe: str) -> int:
         if cfg_path:
             if not cfg_path.is_file():
                 problems.append(f"config missing: {cfg_path}")
-            elif spec["config_format"] in ("mcpServers", "opencode", "zed"):
-                data = _read_json(cfg_path)
-                if spec["config_format"] == "mcpServers" and "agent-babysitter" not in (data.get("mcpServers") or {}):
-                    problems.append("agent-babysitter entry missing in mcpServers")
-                if spec["config_format"] == "opencode" and "agent-babysitter" not in (data.get("mcp") or {}):
-                    problems.append("agent-babysitter entry missing in mcp")
-                if spec["config_format"] == "zed" and "agent-babysitter" not in (data.get("context_servers") or {}):
-                    problems.append("agent-babysitter entry missing in context_servers")
-            elif spec["config_format"] == "toml":
-                if "mcp_servers.agent-babysitter" not in cfg_path.read_text(encoding="utf-8", errors="replace"):
-                    problems.append("agent-babysitter entry missing in config.toml")
-            elif spec["config_format"] == "claude-plugin":
-                if "agent-babysitter" not in _read_json(cfg_path).get("mcpServers", {}):
-                    problems.append("agent-babysitter entry missing in .mcp.json")
+            elif spec["config_format"] in ("mcpServers", "opencode", "zed", "toml", "claude-plugin"):
+                fmt_for_doctor = "mcpServers" if spec["config_format"] == "claude-plugin" else spec["config_format"]
+                problem = _doctor_mcp_entry_problem(fmt_for_doctor, cfg_path)
+                if problem:
+                    problems.append(problem)
         if spec["skill_rel"] and not _rel_home(home, spec["skill_rel"]).is_file():
             problems.append(f"skill missing: {_rel_home(home, spec['skill_rel'])}")
         if problems:
@@ -1005,11 +1085,6 @@ def doctor(selected: list[str], home: Path, python_exe: str) -> int:
         else:
             note = " (skill + manual MCP)" if not cfg_path else ""
             print(f"[OK] {name}: configured at {dest}{note}")
-    if not master_checked and ok and master.is_dir():
-        passed, msg = verify_mcp(python_exe, check_script)
-        if not passed:
-            ok = False
-            print(f"[FAIL] {msg}")
     return 0 if ok else 1
 
 
@@ -1049,7 +1124,18 @@ def main(argv: list[str] | None = None) -> int:
             hint = f" — {act['hint']}" if act.get("hint") else ""
             print(f"    - {act['action']}: {act['path']}{hint}")
     if not args.dry_run:
-        print("\nVerify with: python scripts/install_agents.py --doctor --all")
+        verify_cmd = [
+            "python",
+            "scripts/install_agents.py",
+            "--doctor",
+            "--agent",
+            ",".join(selected),
+        ]
+        if args.home:
+            verify_cmd += ["--home", str(args.home)]
+        if args.python_exe != sys.executable:
+            verify_cmd += ["--python", args.python_exe]
+        print("\nVerify with: " + " ".join(verify_cmd))
     return 0
 
 

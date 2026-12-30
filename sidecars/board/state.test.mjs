@@ -194,3 +194,13 @@ test('missing swarms.json degrades to an empty swarm list', async () => {
   const s = await readState(dir)
   assert.deepEqual(s.swarms, [])
 })
+
+test('mixed-precision timestamps sort chronologically', async () => {
+  const dir = mkTmp('baby-')
+  writeFileSync(join(dir, 'sessions.json'), JSON.stringify({
+    older: { id: 'older', status: 'completed', updated_at: '2026-12-28T10:00:00+00:00' },
+    newer: { id: 'newer', status: 'completed', updated_at: '2026-12-28T10:00:00.500000+00:00' },
+  }))
+  const s = await readState(dir)
+  assert.deepEqual(s.sessions.map(r => r.id), ['newer', 'older'])
+})

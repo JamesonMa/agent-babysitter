@@ -161,16 +161,6 @@ CLAUDE_CODE_ALIASES: dict[str, str] = {
     "mythos": "claude-mythos-5-2",
 }
 
-_MODEL_KEYS = (
-    "model",
-    "default_model",
-    "ANTHROPIC_MODEL",
-    "OPENAI_MODEL",
-    "ANTHROPIC_BASE_URL",
-    "OPENAI_BASE_URL",
-)
-
-
 def fingerprint_backend(*hints: str | None) -> str:
     """Classify a collection of config strings/URLs/models into a backend name."""
     blob = " ".join(str(h) for h in hints if h)
@@ -180,11 +170,6 @@ def fingerprint_backend(*hints: str | None) -> str:
         if pattern.search(blob):
             return backend
     return "unknown"
-
-
-def _parse_semver_like(text: str) -> str | None:
-    m = re.search(r"\d+(?:\.\d+)+", text or "")
-    return m.group(0) if m else None
 
 
 def _read_text(path: Path) -> str:
@@ -627,9 +612,30 @@ def _strip_jsonc_text(text: str) -> str:
                 i += 1
             i += 2
             continue
+        if c == ",":
+            # Drop a trailing comma only outside strings, even when a comment
+            # sits between the comma and the closing bracket.
+            j = i + 1
+            while j < n:
+                while j < n and text[j] in " \t\r\n":
+                    j += 1
+                if text.startswith("//", j):
+                    while j < n and text[j] not in "\r\n":
+                        j += 1
+                    continue
+                if text.startswith("/*", j):
+                    j += 2
+                    while j + 1 < n and not (text[j] == "*" and text[j + 1] == "/"):
+                        j += 1
+                    j = min(n, j + 2)
+                    continue
+                break
+            if j < n and text[j] in "}]":
+                i += 1
+                continue
         out.append(c)
         i += 1
-    return re.sub(r",\s*([}\]])", r"\1", "".join(out))
+    return "".join(out)
 
 
 def _extract_yaml_hints(text: str) -> tuple[str | None, list[str], list[str]]:
@@ -998,7 +1004,9 @@ def detect_for_provider(
             sources.extend(cc_sources)
             cc_used = True
     if backend == "unknown":
-        backend = _NATIVE_BACKEND.get(provider, "unknown")
+        backend = _NATIVE_BACKEND.get(provider) or (
+            provider if provider in BACKENDS and provider != "unknown" else "unknown"
+        )
     if cc_hints and (cc_used or not config_hints):
         added = 0
         for hint in cc_hints:
@@ -1072,9 +1080,12 @@ def validate_policy(policy: Mapping[str, Any] | None) -> dict[str, Any]:
     for key in ("auto_route", "frontier_delegate"):
         if key in clean and not isinstance(clean[key], bool):
             raise ValueError(f"model_policy.{key} must be a boolean.")
-    for key in ("default_tier", "deepseek_model", "minimax_model", "frontier_model"):
+    for key in ("default_tier", "deepseek_model", "minimax_model"):
         if key in clean and (not isinstance(clean[key], str) or not clean[key].strip()):
             raise ValueError(f"model_policy.{key} must be a non-empty string.")
+    if "frontier_model" in clean and clean["frontier_model"] is not None:
+        if not isinstance(clean["frontier_model"], str) or not clean["frontier_model"].strip():
+            raise ValueError("model_policy.frontier_model must be a non-empty string or null.")
     if "default_tier" in clean and clean["default_tier"] not in TIERS:
         raise ValueError(f"model_policy.default_tier must be one of {', '.join(TIERS)}.")
     catalog = clean.get("catalog")
@@ -1094,17 +1105,18 @@ def validate_policy(policy: Mapping[str, Any] | None) -> dict[str, Any]:
 
 def resolve_model(
     provider: str,
-    tier: str = "cheap",
+    tier: str | None = None,
     explicit_model: str | None = None,
     env: Mapping[str, str] | None = None,
     home: Path | str | None = None,
     policy: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Resolve the concrete model for a task tier, applying the cost rules."""
-    tier = (tier or "cheap").strip().lower()
-    if tier not in TIERS:
-        raise ValueError(f"tier must be one of {', '.join(TIERS)}.")
     pol = merged_policy(policy)
+    effective_tier = str(tier or pol.get("default_tier") or "cheap").strip().lower()
+    if effective_tier not in TIERS:
+        raise ValueError(f"tier must be one of {', '.join(TIERS)}.")
+    tier = effective_tier
     detection = detect_for_provider(provider, env=env, home=home)
     backend = detection["backend"]
 

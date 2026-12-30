@@ -102,7 +102,15 @@ _PS_PROVIDER_PATH = re.compile(
     r"((?:HKLM|HKCU|HKCR|HKU|HKCC|Registry|Cert|Env|Variable):[\\/][^\s\"'`;|&]+)",
     re.IGNORECASE,
 )
-_ABS_POSIX_PATH = re.compile(r"(?:^|\s)(/(?:[^\s\"'`;|&]+))")
+# Shell redirections (`>/tmp/x`, `2>/tmp/x`, `&>/tmp/x`) and parameter
+# expansions (`${OUT:-/tmp/x}`) can put an absolute path immediately after
+# punctuation. Match a `/` preceded by anything except a word character, a
+# slash, `.` (relative `./x` or `a/./b`), `}`/`)` (`${PWD}/x`, `$(pwd)/x`),
+# or a Windows drive colon (`C:/...`) so all forms are caught without
+# misreading relative or drive-letter paths as POSIX absolutes.
+_ABS_POSIX_PATH = re.compile(
+    r"""(?<![A-Za-z0-9_/.})])(?<![A-Za-z]:)(/(?:[^\s"'`;|&<>]+))"""
+)
 
 
 def _is_within_cwd(target_str: str, cwd_path: Path) -> bool:
@@ -179,7 +187,7 @@ def evaluate(
         )
 
     if _DESTRUCTIVE_VERBS.search(text):
-        if re.search(r"(?:^|[\s\"'])\.\.(?:[/\\]|$)", text):
+        if re.search(r"(?:^|[\s/\\\"'])\.\.(?:[/\\]|$)", text):
             return PolicyDecision(
                 action="pause",
                 reason="Destructive operation uses parent-directory traversal ('..').",

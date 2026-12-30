@@ -116,8 +116,11 @@ export async function performAction(stateDir, action, args, opts = {}) {
   try {
     return await userAction(stateDir, action, args, opts)
   } catch (err) {
+    // Retry only when the request clearly never reached a daemon. A reset or
+    // host error can arrive after the daemon accepted a send/DM action, and
+    // replaying it would duplicate prompts or wake-ups.
     const lostConnection =
-      err && ['ECONNREFUSED', 'ECONNRESET', 'EHOSTUNREACH', 'ENOENT'].includes(err.code)
+      err && ['ECONNREFUSED', 'ENOENT'].includes(err.code)
     const notRunning = err && /daemon is not running/i.test(err.message || '')
     if (!lostConnection && !notRunning) throw err
 

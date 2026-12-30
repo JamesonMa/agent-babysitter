@@ -573,13 +573,20 @@ def register_custom_provider(spec_dict: dict[str, Any]) -> ProviderSpec:
     name = str(spec_dict.get("name") or "").strip().lower()
     if not name:
         raise ValueError("custom provider needs a 'name'")
-    if name in PROVIDERS or name in _ALIASES:
+    if name in PROVIDERS or name in _ALIASES or name in _CUSTOM_ALIASES:
         raise ValueError(f"custom provider name '{name}' collides with a built-in provider or alias")
     if name in _CUSTOM_SPECS:
         raise ValueError(f"custom provider '{name}' is already registered")
-    raw_aliases = spec_dict.get("aliases", [])
-    if isinstance(raw_aliases, str):
-        raw_aliases = [raw_aliases]
+    def _string_list(value: Any, field: str) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            return [value]
+        if isinstance(value, (list, tuple)):
+            return [str(item) for item in value]
+        raise ValueError(f"custom provider '{field}' must be a string or a list")
+
+    raw_aliases = _string_list(spec_dict.get("aliases"), "aliases")
     clean_aliases: list[str] = []
     for raw_alias in raw_aliases:
         alias = str(raw_alias).strip().lower()
@@ -590,9 +597,11 @@ def register_custom_provider(spec_dict: dict[str, Any]) -> ProviderSpec:
         if alias == name:
             raise ValueError(f"custom provider alias '{alias}' duplicates its own name")
         clean_aliases.append(alias)
-    binaries = spec_dict.get("binaries") or ([spec_dict["command"]] if spec_dict.get("command") else [name])
-    if isinstance(binaries, str):
-        binaries = [binaries]
+    raw_binaries = spec_dict.get("binaries")
+    if raw_binaries:
+        binaries = _string_list(raw_binaries, "binaries")
+    else:
+        binaries = [spec_dict["command"]] if spec_dict.get("command") else [name]
     raw_modes = spec_dict.get("modes") or {"default": []}
     modes: list[tuple[str, tuple[str, ...]]] = []
     if isinstance(raw_modes, dict):
@@ -600,10 +609,14 @@ def register_custom_provider(spec_dict: dict[str, Any]) -> ProviderSpec:
             if isinstance(flags, str):
                 flags = shlex.split(flags, posix=(os.name != "nt"))
                 flags = [f[1:-1] if len(f) >= 2 and f[0] == '"' and f[-1] == '"' else f for f in flags]
-            modes.append((str(mode), tuple(str(f) for f in (flags or []))))
+            else:
+                flags = _string_list(flags, f"modes.{mode}")
+            modes.append((str(mode), tuple(str(f) for f in flags)))
     elif isinstance(raw_modes, (list, tuple)):
         for mode in raw_modes:
             modes.append((str(mode), ()))
+    else:
+        raise ValueError("custom provider 'modes' must be an object or a list")
     if not any(mode == "default" for mode, _ in modes):
         modes.insert(0, ("default", ()))
     default_mode = str(spec_dict.get("default_mode") or "default")
@@ -616,7 +629,14 @@ def register_custom_provider(spec_dict: dict[str, Any]) -> ProviderSpec:
             return ()
         if isinstance(val, str):
             return tuple(shlex.split(val)) if val.strip() else ()
-        return tuple(str(v) for v in val)
+        if isinstance(val, (list, tuple)):
+            return tuple(str(v) for v in val)
+        raise ValueError(f"custom provider '{key}' must be a string or a list")
+
+    raw_session_dirs = spec_dict.get("session_dirs")
+    session_dirs = tuple(
+        str(d).strip() for d in _string_list(raw_session_dirs, "session_dirs") if str(d).strip()
+    )
 
     spec = ProviderSpec(
         name=name,
@@ -634,7 +654,7 @@ def register_custom_provider(spec_dict: dict[str, Any]) -> ProviderSpec:
         output_args=_tuple("output_args"),
         post_args=_tuple("post_args"),
         install_hint=str(spec_dict.get("install_hint") or ""),
-        session_dirs=tuple(str(d) for d in spec_dict.get("session_dirs", [])),
+        session_dirs=session_dirs,
         experimental=bool(spec_dict.get("experimental", True)),
         capabilities=("headless", "custom"),
     )
@@ -748,6 +768,10 @@ def _resolve_batch_shim(cmd_path: Path) -> list[str] | None:
         if not candidate.is_file():
             continue
         suffix = candidate.suffix.lower()
+        # npm shims often mention node.exe before the JS entry point; node.exe
+        # is the interpreter, never the agent itself.
+        if candidate.name.lower() == "node.exe":
+            continue
         if suffix in (".js", ".mjs", ".cjs"):
             node = cmd_path.parent / "node.exe"
             node_path = str(node) if node.is_file() else shutil.which("node")
@@ -1097,6 +1121,7 @@ def _extract_text(obj: dict[str, Any], _depth: int = 0) -> str:
 def _read_jsonl_summary(path: Path, max_head_lines: int = 8, tail_bytes: int = 16384) -> dict[str, Any]:
     """Read session metadata and preview from head and tail of a JSONL file."""
     session_id = path.stem
+    session_id_found = False
     cwd: str | None = None
     preview = ""
 
@@ -1113,18 +1138,21 @@ def _read_jsonl_summary(path: Path, max_head_lines: int = 8, tail_bytes: int = 1
                 except json.JSONDecodeError:
                     continue
                 if isinstance(obj, dict):
-                    session_id = (
+                    payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
+                    explicit_id = (
                         obj.get("sessionId")
                         or obj.get("session_id")
-                        or (obj.get("payload") or {}).get("session_id")
-                        or (obj.get("payload") or {}).get("id")
-                        or session_id
+                        or payload.get("session_id")
                     )
-                    cwd = (
-                        obj.get("cwd")
-                        or (obj.get("payload") or {}).get("cwd")
-                        or cwd
-                    )
+                    if explicit_id:
+                        session_id = explicit_id
+                        session_id_found = True
+                    elif not session_id_found and payload.get("id"):
+                        # Some stores (Codex) put the real session id in
+                        # payload.id, but message ids must not overwrite it later.
+                        session_id = payload.get("id")
+                        session_id_found = True
+                    cwd = obj.get("cwd") or payload.get("cwd") or cwd
 
         size = path.stat().st_size
         with path.open("rb") as bfh:
@@ -1140,11 +1168,12 @@ def _read_jsonl_summary(path: Path, max_head_lines: int = 8, tail_bytes: int = 1
             except json.JSONDecodeError:
                 continue
             if isinstance(obj, dict):
+                payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
                 if not cwd:
-                    cwd = obj.get("cwd") or (obj.get("payload") or {}).get("cwd")
+                    cwd = obj.get("cwd") or payload.get("cwd")
                 txt = _extract_text(obj)
-                if not txt and isinstance(obj.get("payload"), dict):
-                    txt = _extract_text(obj["payload"])
+                if not txt and payload:
+                    txt = _extract_text(payload)
                 if txt:
                     preview = txt[:200]
                     break
@@ -1168,14 +1197,18 @@ def _discover_jsonl_dir(provider: str, root: Path, limit: int) -> list[dict[str,
     results: list[dict[str, Any]] = []
     if not root.is_dir():
         return results
+    candidates: list[tuple[float, Path]] = []
     try:
-        files = sorted(
-            root.rglob("*.jsonl"),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )[:limit]
+        for path in root.rglob("*.jsonl"):
+            try:
+                candidates.append((path.stat().st_mtime, path))
+            except OSError:
+                # A file that vanished mid-scan must not hide its siblings.
+                continue
     except OSError:
-        return results
+        pass
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    files = [path for _, path in candidates[:limit]]
     for fpath in files:
         info = _read_jsonl_summary(fpath)
         info["provider"] = provider
@@ -1299,12 +1332,21 @@ def _discover_opencode_sessions(limit: int = 30) -> list[dict[str, Any]]:
         if not isinstance(row, dict):
             continue
         time_obj = row.get("time") if isinstance(row.get("time"), dict) else {}
+        updated = row.get("updated") or time_obj.get("updated")
+        if isinstance(updated, (int, float)):
+            # OpenCode may report epoch milliseconds; normalize to ISO so it
+            # sorts alongside the other providers' timestamps.
+            seconds = updated / 1000.0 if updated > 1e11 else float(updated)
+            try:
+                updated = datetime.fromtimestamp(seconds, tz=timezone.utc).isoformat()
+            except (OverflowError, OSError, ValueError):
+                updated = ""
         items.append(
             {
                 "provider": "opencode",
                 "external_session_id": row.get("id") or row.get("sessionID") or "",
                 "cwd": row.get("directory") or row.get("cwd"),
-                "updated_at": str(row.get("updated") or time_obj.get("updated", "") or ""),
+                "updated_at": str(updated or ""),
                 "preview": str(row.get("title") or "")[:200],
                 "log_path": None,
             }

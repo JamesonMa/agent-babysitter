@@ -58,9 +58,9 @@ Legend: `[x]` shipped & tested, `[~]` partially shipped, `[ ]` deferred.
 
 ## 6. Testing — DONE
 - [x] `tests/test_babysitter.py` — 38 tests (policy, modes, daemon, MCP e2e).
-- [x] `tests/test_v2.py` — 137 tests (routing, providers, updater, inbox/webhook, stress 120 tasks, installer all agents/doctor, board assets/contrast, swarms, MCP config scopes).
+- [x] `tests/test_v2.py` — 157 tests (routing, providers, updater, inbox/webhook, stress 120 tasks, installer all agents/doctor, board assets/contrast, swarms, MCP config scopes).
 - [x] `tests/test_swarm_http.py` — 3 tests (worker CLI over the real daemon HTTP surface).
-- [x] Node tests — 28 tests (`state.test.mjs`, `daemon_api.test.mjs`, `board_v2.test.mjs`, `swarm_panel.test.mjs`). Total: 206 tests (38 + 137 + 3 + 28).
+- [x] Node tests — 38 tests (`state.test.mjs`, `daemon_api.test.mjs`, `board_v2.test.mjs`, `swarm_panel.test.mjs`). Total: 236 tests (38 + 157 + 3 + 38).
 - [x] Repeated full runs green; compile/syntax checks green.
 - [x] Real browser verification of the board via headless Chrome (light/dark at-rest computed styles, screenshots, theme persistence, keyboard nav, approve, update install, logs, legend, search).
 

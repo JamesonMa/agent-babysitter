@@ -1312,9 +1312,72 @@ html[data-density="compact"] .row-preview { font-size: 11px; }
   color: var(--ab-fg);
 }
 
-.swarm-member-name { font-weight: 700; }
+.swarm-member.selected { border-color: var(--ab-accent); background: var(--ab-accent-soft); }
+.swarm-member[data-presence="busy"] { border-left-color: var(--ab-accent); }
+.swarm-member[data-presence="waiting for approval"] { border-left-color: var(--ab-warning); }
+.swarm-member[data-presence="offline"] { border-left-color: var(--ab-muted); }
+
+.swarm-member-name {
+  font: inherit;
+  font-weight: 700;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--ab-fg);
+  cursor: pointer;
+}
+
+.swarm-member-name:hover { text-decoration: underline; }
+.swarm-member-name:focus-visible { outline: 2px solid var(--ab-accent); outline-offset: 1px; }
 .swarm-member-role { color: var(--ab-muted); font-size: 12px; }
-.swarm-member-actions { display: inline-flex; gap: 5px; }
+
+.swarm-presence {
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--ab-border);
+  color: var(--ab-muted);
+}
+
+.swarm-member[data-presence="available"] .swarm-presence { color: var(--ab-live); border-color: var(--ab-live); }
+.swarm-member[data-presence="busy"] .swarm-presence { color: var(--ab-accent); border-color: var(--ab-accent); }
+.swarm-member[data-presence="waiting for approval"] .swarm-presence { color: var(--ab-warning); border-color: var(--ab-warning); }
+
+.swarm-thread {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 11px 12px;
+  border: 1px solid var(--ab-border);
+  border-radius: 8px;
+  background: var(--ab-surface);
+}
+
+.swarm-msg {
+  max-width: 85%;
+  padding: 7px 9px;
+  border: 1px solid var(--ab-border);
+  border-radius: 8px;
+  background: var(--ab-bg);
+}
+
+.swarm-msg.out { align-self: flex-end; border-color: var(--ab-accent); background: var(--ab-accent-soft); }
+.swarm-msg.in { align-self: flex-start; }
+.swarm-msg-author { font-weight: 700; font-size: 12px; }
+
+.swarm-working {
+  align-self: flex-start;
+  color: var(--ab-muted);
+  font-size: 12px;
+  font-style: italic;
+}
+.swarm-pending {
+  font-size: 11px;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid var(--ab-border);
+  color: var(--ab-muted);
+}
 
 .swarm-flag {
   font-size: 11px;

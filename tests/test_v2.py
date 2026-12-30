@@ -1167,6 +1167,31 @@ class UpdaterTests(unittest.TestCase):
         finally:
             _cleanup_home(root)
 
+    def test_target_version_does_not_install_prerelease_on_stable(self) -> None:
+        root = self._old_root("1.0.0")
+        try:
+            z = _make_zip({"VERSION": "2.0.0-beta.1\n", "server/daemon.py": "# beta\n"})
+            beta = _release_json(
+                "v2.0.0-beta.1",
+                "https://example/beta.zip",
+                digest="sha256:" + hashlib.sha256(z).hexdigest(),
+                prerelease=True,
+            )
+            res = updater.apply_update(
+                root=root,
+                channel="stable",
+                force=True,
+                target_version="2.0.0",
+                fetch_json=lambda u: [beta],
+                fetch_bytes=lambda u: z,
+                restart_daemon=False,
+            )
+            self.assertFalse(res["updated"], res)
+            self.assertIn("not found", res["error"])
+            self.assertEqual(updater.current_version(root), "1.0.0")
+        finally:
+            _cleanup_home(root)
+
     def _old_root(self, version: str = "1.0.0") -> Path:
         root = _make_home({
             "VERSION": version + "\n",
@@ -2112,6 +2137,272 @@ class SecurityRegressionTests(unittest.TestCase):
         self.assertTrue(d._should_exit_idle(now))
         self.assertEqual(daemon_module._error_text(TimeoutError()), "TimeoutError")
 
+    def test_jsonc_stripper_preserves_commas_inside_strings(self) -> None:
+        raw = '{"model": "custom,}", // comment\n "list": [1, 2,], }'
+        parsed = json.loads(models._strip_jsonc_text(raw))
+        self.assertEqual(parsed["model"], "custom,}")
+        self.assertEqual(parsed["list"], [1, 2])
+
+    def test_model_routing_regressions(self) -> None:
+        # Canonical backend names resolve to themselves when no config hints.
+        dec = models.resolve_model("deepseek", tier="cheap", env={}, home=self.state)
+        self.assertEqual(dec["backend"], "deepseek")
+        self.assertEqual(dec["model"], "deepseek-flash")
+        self.assertEqual(
+            models.resolve_model("zhipu", tier="cheap", env={}, home=self.state)["backend"], "zhipu"
+        )
+        # policy.default_tier applies when the caller omits tier.
+        dec = models.resolve_model(
+            "codex", env={}, home=self.state, policy={"default_tier": "standard"}
+        )
+        self.assertEqual(dec["tier"], "standard")
+        self.assertEqual(dec["model"], "gpt-6.2-sol")
+        # frontier_model: null means the backend's own frontier model.
+        clean = models.validate_policy({"frontier_delegate": True, "frontier_model": None})
+        self.assertIsNone(clean["frontier_model"])
+        dec = models.resolve_model(
+            "codex",
+            tier="frontier",
+            env={},
+            home=self.state,
+            policy={"frontier_delegate": True, "frontier_model": None},
+        )
+        self.assertEqual(dec["model"], "gpt-6.3-astra")
+
+    def test_provider_registration_discovery_and_shim_regressions(self) -> None:
+        providers.clear_custom_providers()
+        try:
+            providers.register_custom_provider({"name": "alpha", "aliases": ["beta"], "command": "alpha-bin"})
+            with self.assertRaises(ValueError):
+                providers.register_custom_provider({"name": "beta", "command": "beta-bin"})
+            spec = providers.register_custom_provider(
+                {"name": "gamma", "command": "gamma-bin", "session_dirs": ".agent/sessions"}
+            )
+            self.assertEqual(spec.session_dirs, (".agent/sessions",))
+        finally:
+            providers.clear_custom_providers()
+
+        # Mixed JSONL payloads must not abort discovery or overwrite the
+        # explicit session id with a later message id.
+        log = self.state / "session.jsonl"
+        log.write_text(
+            "\n".join(
+                [
+                    json.dumps({"type": "message", "payload": "hello"}),
+                    json.dumps({"sessionId": "s1", "cwd": "/work"}),
+                    json.dumps({"payload": {"id": "m1"}}),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        info = providers._read_jsonl_summary(log)
+        self.assertEqual(info["external_session_id"], "s1")
+        self.assertEqual(info["cwd"], "/work")
+        codex_log = self.state / "rollout.jsonl"
+        codex_log.write_text(json.dumps({"payload": {"id": "codex-sess", "cwd": "/w"}}) + "\n", encoding="utf-8")
+        self.assertEqual(
+            providers._read_jsonl_summary(codex_log)["external_session_id"], "codex-sess"
+        )
+
+        # A Windows shim mentioning node.exe before the JS entry resolves to
+        # node + script, never to node.exe alone.
+        shim_dir = self.state / "shim"
+        pkg = shim_dir / "node_modules" / "pkg"
+        pkg.mkdir(parents=True)
+        (shim_dir / "node.exe").write_bytes(b"")
+        script = pkg / "cli.js"
+        script.write_text("console.log('ok')\n", encoding="utf-8")
+        shim = shim_dir / "fakecli.cmd"
+        shim.write_text(
+            '"%~dp0\\node.exe" "%~dp0\\node_modules\\pkg\\cli.js" %*\n', encoding="utf-8"
+        )
+        with mock.patch("providers.os.name", "nt"):
+            resolved = providers._resolve_batch_shim(shim)
+        self.assertEqual(resolved, [str(shim_dir / "node.exe"), str(script.resolve())])
+
+    def test_malformed_custom_provider_fields_are_skipped(self) -> None:
+        state = self.state / "custombad"
+        state.mkdir()
+        bad_entries = [
+            {"name": "x", "command": "x", "session_dirs": 1},
+            {"name": "y", "command": "y", "aliases": 1},
+            {"name": "z", "command": "z", "binaries": 1},
+            {"name": "w", "command": "w", "prompt_flag": 1},
+            {"name": "q", "command": "q", "modes": 1},
+        ]
+        good_entry = {"name": "good", "command": "goodbin"}
+        (state / "config.json").write_text(
+            json.dumps({"custom_providers": bad_entries + [good_entry]}), encoding="utf-8"
+        )
+        try:
+            m = SessionManager(state_dir=state)
+            self.assertEqual(m.config["custom_providers"], bad_entries + [good_entry])
+            self.assertTrue(providers.is_supported("good"))
+            for name in ("x", "y", "z", "w", "q"):
+                self.assertFalse(providers.is_supported(name), name)
+            providers.clear_custom_providers()
+            for entry in bad_entries:
+                with self.assertRaises(ValueError):
+                    providers.register_custom_provider(entry)
+        finally:
+            providers.clear_custom_providers()
+
+    def test_wrong_type_state_files_are_quarantined(self) -> None:
+        state = self.state / "badstate"
+        state.mkdir()
+        for name in ("config.json", "sessions.json", "approvals.json", "swarms.json", "swarm_tokens.json"):
+            (state / name).write_text("[]\n", encoding="utf-8")
+        m = SessionManager(state_dir=state)
+        self.assertIsInstance(m.config, dict)
+        self.assertEqual(m.sessions, {})
+        self.assertEqual(m.approvals, {})
+        self.assertEqual(m.swarm_store.swarms, {"swarms": {}})
+        self.assertEqual(m.swarm_store.tokens, {})
+        for name in ("config.json", "sessions.json", "approvals.json", "swarms.json", "swarm_tokens.json"):
+            self.assertFalse((state / name).exists(), name)
+            self.assertTrue(list(state.glob(f"{name}.corrupt-*")), name)
+
+        # A dict with the wrong shape for the nested map is normalized too.
+        state2 = self.state / "badshape"
+        state2.mkdir()
+        (state2 / "swarms.json").write_text('{"swarms": []}\n', encoding="utf-8")
+        (state2 / "swarm_tokens.json").write_text('{"k": "not-an-entry"}\n', encoding="utf-8")
+        m2 = SessionManager(state_dir=state2)
+        self.assertEqual(m2.swarm_store.swarms, {"swarms": {}})
+        self.assertEqual(m2.swarm_store.tokens, {})
+
+        # Non-object rows and nested lists are dropped instead of crashing list/status.
+        state3 = self.state / "badrows"
+        state3.mkdir()
+        (state3 / "swarms.json").write_text(
+            json.dumps(
+                {
+                    "swarms": {
+                        "x": [],
+                        "y": None,
+                        "z": "bad",
+                        "ok": {
+                            "id": "ok",
+                            "members": {"m": "bad", "good": {"name": "good"}},
+                            "board": ["bad", {"id": "p", "text": "t"}],
+                            "dms": [None, {"id": "d1", "to": "good", "text": "hi"}],
+                        },
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        m3 = SessionManager(state_dir=state3)
+        rows = m3.swarm_list(director="claude")["swarms"]
+        self.assertEqual([r["swarm_id"] for r in rows], ["ok"])
+        swarm = m3.swarm_store.get("ok")
+        self.assertEqual(sorted(swarm["members"]), ["good"])
+        self.assertEqual([p["id"] for p in swarm["board"]], ["p"])
+        self.assertEqual([d["id"] for d in swarm["dms"]], ["d1"])
+
+        # Non-object session and approval rows are dropped, not dereferenced.
+        state4 = self.state / "badrows2"
+        state4.mkdir()
+        (state4 / "sessions.json").write_text(
+            json.dumps(
+                {
+                    "x": [],
+                    "y": None,
+                    "ok": {"id": "ok", "status": "completed", "director": "claude"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        (state4 / "approvals.json").write_text(
+            json.dumps(
+                {
+                    "a": "bad",
+                    "b": None,
+                    "ok": {
+                        "approval_id": "ok",
+                        "session_id": "s",
+                        "status": "pending",
+                        "payload": {"director": "claude"},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        m4 = SessionManager(state_dir=state4)
+        self.assertEqual(sorted(m4.sessions), ["ok"])
+        self.assertEqual(sorted(m4.approvals), ["ok"])
+        self.assertEqual(
+            [a["approval_id"] for a in m4.list_approvals(status_filter="all", director="claude")["approvals"]],
+            ["ok"],
+        )
+
+    def test_policy_catches_quoted_posix_and_embedded_traversal_paths(self) -> None:
+        target = str(self.work.parent / "outside.txt")
+        for prompt, rule in (
+            (f'rm -f "{target}"', "outside_workspace_path"),
+            ("rm -f sub/../../outside", "outside_workspace_traversal"),
+            ("rm -f >/tmp/outside", "outside_workspace_path"),
+            ("rm -f ${TARGET:-/tmp/outside}", "outside_workspace_path"),
+        ):
+            dec = policy.evaluate(prompt, cwd=str(self.work))
+            self.assertEqual(dec.action, "pause", f"expected pause for {prompt!r}: {dec}")
+            self.assertEqual(dec.matched_rule, rule)
+
+    def test_policy_allows_relative_dot_paths_in_destructive_commands(self) -> None:
+        for prompt in (
+            "rm ./dist/app.js",
+            "mv ./a.txt ./b.txt",
+            "rm dist/./out.txt",
+            "rm -f ${PWD}/file",
+            "rm -f $(pwd)/file",
+        ):
+            dec = policy.evaluate(prompt, cwd=str(self.work))
+            self.assertEqual(dec.action, "allow", f"expected allow for {prompt!r}: {dec}")
+
+    def test_manager_batch_validation_stop_and_panel_scope(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            # A bad later task must not leave an earlier session running.
+            with self.assertRaises(ValueError):
+                await m.spawn(
+                    [
+                        {"provider": "mock", "prompt": "ok", "cwd": str(self.work)},
+                        {"provider": "not-a-provider", "prompt": "bad", "cwd": str(self.work)},
+                    ],
+                    director="claude",
+                )
+            self.assertEqual(m.sessions, {})
+
+            # Stopping a finished session is a no-op and keeps its result.
+            done = await m.spawn(
+                [{"provider": "mock", "prompt": "hi", "cwd": str(self.work)}],
+                director="claude",
+            )
+            done_id = done["sessions"][0]["id"]
+            await self._wait_completed(m, done_id)
+            stopped = await m.stop(session_id=done_id, director="claude")
+            self.assertEqual(stopped["stopped"], [])
+            self.assertEqual(m.sessions[done_id]["status"], "completed")
+
+            # The user's panel path reaches director-owned sessions.
+            paused = await m.spawn(
+                [{"provider": "mock", "prompt": "run rm -rf build", "cwd": str(self.work)}],
+                director="claude",
+            )
+            paused_id = paused["sessions"][0]["id"]
+            # A mode change must not trample an active turn or pending approval.
+            with self.assertRaises(RuntimeError):
+                await m.set_mode(paused_id, "plan", director="claude")
+            panel_stop = await m.user_action("stop", {"session_id": paused_id})
+            self.assertIn(paused_id, panel_stop["stopped"])
+            self.assertEqual(m.sessions[paused_id]["status"], "stopped")
+            panel_inbox = await m.user_action("inbox", {})
+            self.assertIn(done_id, [e["id"] for e in panel_inbox["events"]])
+            await m.shutdown()
+
+        asyncio.run(main())
+
     def test_providers_tool_models_include_policy_and_custom_providers_roundtrip(self) -> None:
         async def main() -> None:
             m = SessionManager(state_dir=self.state)
@@ -2293,6 +2584,87 @@ class InstallerTests(unittest.TestCase):
         shared_sessions = self.home / ".agent-babysitter" / "state" / "sessions.json"
         self.assertTrue(shared_sessions.is_file())
         self.assertIn("ses_keep", shared_sessions.read_text(encoding="utf-8"))
+
+    def test_installer_preserves_mcp_and_handles_config_edge_cases(self) -> None:
+        # Reinstall keeps unrelated MCP servers in plugin-managed configs.
+        args = ["--home", str(self.home), "--agent", "claude", "--agent", "antigravity", "--python", self.python]
+        self.assertEqual(self._run(args), 0)
+        cl = self.home / ".claude/skills/agent-babysitter/.mcp.json"
+        ag = self.home / ".gemini/config/plugins/agent-babysitter/mcp_config.json"
+        for path in (cl, ag):
+            data = json.loads(path.read_text(encoding="utf-8"))
+            data["mcpServers"]["other"] = {"command": "x"}
+            path.write_text(json.dumps(data), encoding="utf-8")
+        self.assertEqual(self._run(args), 0)
+        for path in (cl, ag):
+            servers = json.loads(path.read_text(encoding="utf-8"))["mcpServers"]
+            self.assertIn("other", servers)
+            self.assertIn("agent-babysitter", servers)
+
+        # A Codex table with a trailing comment is not swallowed.
+        codex = self.home / ".codex/config.toml"
+        codex.parent.mkdir(parents=True, exist_ok=True)
+        codex.write_text(
+            '[mcp_servers.agent-babysitter]\ncommand = "old"\n\n'
+            '[mcp_servers.other] # local\ncommand = "x"\n',
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            self._run(["--home", str(self.home), "--agent", "codex", "--python", self.python]), 0
+        )
+        text = codex.read_text(encoding="utf-8")
+        self.assertIn("[mcp_servers.other] # local", text)
+        self.assertIn('command = "x"', text)
+
+        # Unterminated managed blocks and transient read errors refuse to rewrite.
+        broken = self.home / "broken.toml"
+        broken_text = '# agent-babysitter:start\n[mcp_servers.x]\ncommand = "y"\n'
+        broken.write_text(broken_text, encoding="utf-8")
+        with self.assertRaises(SystemExit):
+            installer_agents._write_codex_toml(broken, self.python, "s", True)
+        self.assertEqual(broken.read_text(encoding="utf-8"), broken_text)
+
+        existing = self.home / "unreadable.toml"
+        existing.write_text('model = "keep"\n', encoding="utf-8")
+        with mock.patch.object(Path, "read_text", side_effect=PermissionError("busy")):
+            with self.assertRaises(SystemExit):
+                installer_agents._write_codex_toml(existing, self.python, "s", False)
+        self.assertEqual(existing.read_text(encoding="utf-8"), 'model = "keep"\n')
+
+        # Zed string values containing comma+bracket are not altered.
+        zed = self.home / ".config/zed/settings.json"
+        zed.parent.mkdir(parents=True, exist_ok=True)
+        zed.write_text(
+            '{\n  // comment\n  "cmd": "echo a,b,]",\n  "trailing": [1,2,],\n}\n',
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            self._run(["--home", str(self.home), "--agent", "zed", "--python", self.python]), 0
+        )
+        zed_data = json.loads(zed.read_text(encoding="utf-8"))
+        self.assertEqual(zed_data["cmd"], "echo a,b,]")
+
+        # Empty agent selection is refused instead of writing shared state.
+        empty_home = self.home / "empty"
+        with self.assertRaises(SystemExit):
+            installer_agents.main(["--home", str(empty_home), "--agent", " , ", "--python", self.python])
+        self.assertFalse((empty_home / ".agent-babysitter").exists())
+
+        # Tree-only install passes doctor; a broken MCP entry fails doctor.
+        tree_home = self.home / "treeonly"
+        self.assertEqual(
+            self._run(["--home", str(tree_home), "--agent", "claude", "--python", self.python]), 0
+        )
+        self.assertEqual(
+            self._run(["--home", str(tree_home), "--agent", "claude", "--doctor", "--python", self.python]), 0
+        )
+        cfg = tree_home / ".claude/skills/agent-babysitter/.mcp.json"
+        data = json.loads(cfg.read_text(encoding="utf-8"))
+        data["mcpServers"]["agent-babysitter"]["command"] = ""
+        cfg.write_text(json.dumps(data), encoding="utf-8")
+        self.assertEqual(
+            self._run(["--home", str(tree_home), "--agent", "claude", "--doctor", "--python", self.python]), 1
+        )
 
     def test_install_is_idempotent(self) -> None:
         self.assertEqual(self._run(["--home", str(self.home), "--agent", "codex", "--agent", "claude", "--python", self.python]), 0)
@@ -2820,6 +3192,43 @@ class SwarmTests(unittest.TestCase):
 
         asyncio.run(main())
 
+    def test_transient_read_error_does_not_wipe_swarms(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            res = await self._make_swarm(m)
+            await m.shutdown()
+            before = (self.state / "swarms.json").read_text(encoding="utf-8")
+            self.assertIn(res["swarm_id"], before)
+            store_cls = m.swarm_store.__class__
+            with mock.patch.object(Path, "open", side_effect=PermissionError("file is busy")):
+                with self.assertRaises(OSError):
+                    store_cls(self.state)
+            self.assertEqual((self.state / "swarms.json").read_text(encoding="utf-8"), before)
+
+        asyncio.run(main())
+
+    def test_explicit_zero_turn_budget_clamps_to_one(self) -> None:
+        store = SessionManager(state_dir=self.state).swarm_store
+        swarm = store.create("zero", "claude", turn_budget=0)
+        self.assertEqual(swarm["turn_budget"], 1)
+        self.assertTrue(store.consume_turn(swarm))
+        self.assertFalse(store.consume_turn(swarm))
+
+    def test_worker_inbox_does_not_replay_read_messages(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            res = await self._make_swarm(m, members=1)
+            swarm = m.swarm_store.get(res["swarm_id"])
+            m.swarm_store.send_dm(swarm, "m1", "m0", "please check auth")
+            token = m.swarm_store.token_for(res["swarm_id"], "m0")
+            first = await m.swarm_call(token, "inbox", {})
+            self.assertEqual([msg["text"] for msg in first["messages"]], ["please check auth"])
+            second = await m.swarm_call(token, "inbox", {})
+            self.assertEqual(second["messages"], [])
+            await m.shutdown()
+
+        asyncio.run(main())
+
     def test_risky_dm_pauses_for_approval_instead_of_running(self) -> None:
         async def main() -> None:
             m = SessionManager(state_dir=self.state)
@@ -2887,6 +3296,37 @@ class SwarmTests(unittest.TestCase):
             self.assertFalse(second["woken"])
             swarm = m.swarm_store.get(swarm_id)
             self.assertTrue(swarm["closed"])
+            await m.shutdown()
+
+        asyncio.run(main())
+
+    def test_held_dm_does_not_consume_turn_budget(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            res = await m.swarm_create(
+                name="budget",
+                members=[{"name": "m0", "provider": "mock", "prompt": "p", "cwd": str(self.work)}],
+                director="claude",
+                turn_budget=1,
+            )
+            swarm_id = res["swarm_id"]
+            target = res["members"][0]["session_id"]
+            await self._wait_status(m, target, ("live",))
+
+            out = await m.swarm_dm(swarm_id, "m0", "run rm -rf build", director="claude")
+            self.assertFalse(out["woken"])
+            self.assertEqual(m.swarm_store.get(swarm_id)["turns_used"], 0)
+            approval = m.list_approvals(status_filter="pending", director="claude")["approvals"][0]
+            await m.decide_approval(approval["approval_id"], "deny", director="claude")
+            self.assertEqual(m.swarm_store.get(swarm_id)["turns_used"], 0)
+            self.assertFalse(m.swarm_store.get(swarm_id)["closed"])
+
+            # Approving a gated DM charges exactly the one turn it runs.
+            await m.swarm_dm(swarm_id, "m0", "run rm -rf build", director="claude")
+            approval = m.list_approvals(status_filter="pending", director="claude")["approvals"][0]
+            await m.decide_approval(approval["approval_id"], "approve", director="claude")
+            await self._wait_status(m, target, ("live",))
+            self.assertEqual(m.swarm_store.get(swarm_id)["turns_used"], 1)
             await m.shutdown()
 
         asyncio.run(main())
@@ -3126,6 +3566,178 @@ class SwarmTests(unittest.TestCase):
 
         asyncio.run(main())
 
+    def test_a_risky_dm_to_a_busy_member_is_held_for_approval(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            res = await self._make_swarm(m)
+            swarm_id = res["swarm_id"]
+            target = res["members"][1]["session_id"]
+            await self._wait_status(m, target, ("live",))
+
+            m.sessions[target]["status"] = "running"
+            out = await m.swarm_dm(swarm_id, "m1", "run rm -rf build now", director="claude")
+            self.assertFalse(out["woken"])
+            self.assertTrue(out["message"]["held"])
+            self.assertEqual(m.sessions[target]["status"], "running")
+            self.assertEqual(m.swarm_store.inbox(m.swarm_store.get(swarm_id), "m1"), [])
+            approval = m.list_approvals(status_filter="pending", director="claude")["approvals"][0]
+
+            # Approving while the member is busy defers delivery; it does not
+            # interrupt the running turn.
+            out2 = await m.decide_approval(approval["approval_id"], "approve", director="claude")
+            self.assertFalse(out2["resumed"])
+            self.assertEqual(m.sessions[target]["status"], "running")
+            msg = next(x for x in m.swarm_store.get(swarm_id)["dms"] if x["id"] == out["message"]["id"])
+            self.assertFalse(msg["held"])
+            self.assertFalse(msg["read"])
+            self.assertTrue(msg["approved"])
+
+            before = int(m.sessions[target].get("turns", 0))
+            m.sessions[target]["status"] = "live"
+            await m._swarm_drain_pending(
+                m.swarm_store.get(swarm_id), m.swarm_store.get(swarm_id)["members"]["m1"]
+            )
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and int(m.sessions[target].get("turns", 0)) <= before:
+                await asyncio.sleep(0.02)
+            self.assertEqual(int(m.sessions[target].get("turns", 0)), before + 1)
+            await self._wait_status(m, target, ("live",))
+            await m.shutdown()
+
+        asyncio.run(main())
+
+    def test_a_trusted_panel_dm_to_a_busy_member_is_not_gated_on_drain(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            res = await self._make_swarm(m)
+            swarm_id = res["swarm_id"]
+            target = res["members"][1]["session_id"]
+            await self._wait_status(m, target, ("live",))
+
+            m.sessions[target]["status"] = "running"
+            out = await m.swarm_dm(
+                swarm_id, "m1", "run rm -rf build now", trusted=True
+            )
+            self.assertFalse(out["woken"])
+            self.assertFalse(out["message"]["held"])
+            self.assertTrue(out["message"].get("trusted"))
+            self.assertEqual(
+                m.list_approvals(status_filter="pending", director="claude")["count"], 0
+            )
+
+            before = int(m.sessions[target].get("turns", 0))
+            m.sessions[target]["status"] = "live"
+            await m._swarm_drain_pending(
+                m.swarm_store.get(swarm_id), m.swarm_store.get(swarm_id)["members"]["m1"]
+            )
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and int(m.sessions[target].get("turns", 0)) <= before:
+                await asyncio.sleep(0.02)
+            self.assertEqual(int(m.sessions[target].get("turns", 0)), before + 1)
+            self.assertEqual(
+                m.list_approvals(status_filter="pending", director="claude")["count"], 0
+            )
+            await self._wait_status(m, target, ("live",))
+            await m.shutdown()
+
+        asyncio.run(main())
+
+    def test_shutdown_stops_director_owned_sessions(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+
+            async def slow(session_id, prompt, token=None):
+                await asyncio.sleep(5)
+
+            m._execute_mock_turn = slow  # type: ignore[method-assign]
+            spawned = await m.spawn(
+                [{"provider": "mock", "prompt": "work", "cwd": str(self.work)}],
+                director="claude",
+            )
+            sid = spawned["sessions"][0]["id"]
+            await self._wait_status(m, sid, ("running",))
+            await m.shutdown()
+            self.assertEqual(m.sessions[sid]["status"], "stopped")
+
+        asyncio.run(main())
+
+    def test_direct_send_respects_swarm_budget_and_closed_state(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            res = await self._make_swarm(m, members=1)
+            swarm_id = res["swarm_id"]
+            sid = res["members"][0]["session_id"]
+            await self._wait_status(m, sid, ("live",))
+
+            await m.send(prompt="next piece", session_id=sid, director="claude")
+            await self._wait_status(m, sid, ("live",))
+            self.assertEqual(m.swarm_store.get(swarm_id)["turns_used"], 1)
+
+            await m.swarm_stop(swarm_id, director="claude")
+            with self.assertRaises(RuntimeError):
+                await m.send(prompt="after close", session_id=sid, director="claude")
+            self.assertEqual(m.sessions[sid]["status"], "stopped")
+
+            res2 = await m.swarm_create(
+                name="budget",
+                members=[{"name": "solo", "provider": "mock", "prompt": "p", "cwd": str(self.work)}],
+                director="claude",
+                turn_budget=1,
+            )
+            sid2 = res2["members"][0]["session_id"]
+            await self._wait_status(m, sid2, ("live",))
+            await m.swarm_dm(res2["swarm_id"], "solo", "one", director="claude")
+            await self._wait_status(m, sid2, ("live",))
+            with self.assertRaises(RuntimeError):
+                await m.send(prompt="two", session_id=sid2, director="claude")
+            self.assertTrue(m.swarm_store.get(res2["swarm_id"])["closed"])
+            await m.shutdown()
+
+        asyncio.run(main())
+
+    def test_director_name_is_reserved_for_the_owner(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            with self.assertRaises(ValueError):
+                await m.swarm_create(
+                    name="bad",
+                    members=[{
+                        "name": "director", "provider": "mock", "prompt": "p", "cwd": str(self.work),
+                    }],
+                    director="claude",
+                )
+            self.assertEqual(m.swarm_list(director="claude")["count"], 0)
+            await m.shutdown()
+
+        asyncio.run(main())
+
+    def test_a_silent_turn_does_not_repost_the_previous_reply(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            res = await self._make_swarm(m, members=1)
+            swarm_id = res["swarm_id"]
+            sid = res["members"][0]["session_id"]
+            await self._wait_status(m, sid, ("live",))
+            swarm = m.swarm_store.get(swarm_id)
+            original = [p["text"] for p in swarm["board"] if p["author"] == "m0"]
+            self.assertEqual(len(original), 1)
+
+            async def silent(session_id, prompt, token=None):
+                session = m.sessions[session_id]
+                if token is not None and session.get("turn_token") != token:
+                    return
+                session["status"] = "live"
+                await m._swarm_after_turn(session, 0)
+
+            m._execute_mock_turn = silent  # type: ignore[method-assign]
+            await m.swarm_dm(swarm_id, "m0", "say nothing", director="claude")
+            await self._wait_status(m, sid, ("live",))
+            swarm = m.swarm_store.get(swarm_id)
+            self.assertEqual([p["text"] for p in swarm["board"] if p["author"] == "m0"], original)
+            await m.shutdown()
+
+        asyncio.run(main())
+
 
 class McpConfigScopeTests(unittest.TestCase):
     """The root .mcp.json is read in two scopes: plugin and project.
@@ -3176,7 +3788,9 @@ class McpConfigScopeTests(unittest.TestCase):
 class BoardAssetTests(unittest.TestCase):
     CSS = (PLUGIN_DIR / "sidecars" / "board" / "styles.css").read_text(encoding="utf-8")
     HTML = (PLUGIN_DIR / "sidecars" / "board" / "index.html").read_text(encoding="utf-8")
-    JS = (PLUGIN_DIR / "sidecars" / "board" / "app.js").read_text(encoding="utf-8")
+    APP_JS = (PLUGIN_DIR / "sidecars" / "board" / "app.js").read_text(encoding="utf-8")
+    SWARM_JS = (PLUGIN_DIR / "sidecars" / "board" / "swarm_panel.js").read_text(encoding="utf-8")
+    JS = APP_JS + "\n" + SWARM_JS
     STATE_JS = (PLUGIN_DIR / "sidecars" / "board" / "state.mjs").read_text(encoding="utf-8")
 
     @staticmethod
@@ -3308,7 +3922,8 @@ class BoardAssetTests(unittest.TestCase):
         # Theme detection must not sniff body background luminance anymore.
         self.assertNotIn("getComputedStyle(document.body).backgroundColor", self.JS)
         # JS syntax check.
-        proc = subprocess.run(["node", "--check", str(PLUGIN_DIR / "sidecars" / "board" / "app.js")], capture_output=True, text=True)
+        for script in ("app.js", "swarm_panel.js"):
+            proc = subprocess.run(["node", "--check", str(PLUGIN_DIR / "sidecars" / "board" / script)], capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         proc = subprocess.run(["node", "--check", str(PLUGIN_DIR / "sidecars" / "board" / "state.mjs")], capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)

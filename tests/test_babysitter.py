@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -445,11 +446,14 @@ class DaemonTests(unittest.TestCase):
 
         # Kill the daemon the way a crash would: forced, so it never runs its
         # cleanup and daemon.json keeps pointing at a port nothing listens on.
-        subprocess.run(
-            ["taskkill", "/F", "/PID", str(info["pid"])],
-            capture_output=True,
-            check=False,
-        )
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/F", "/PID", str(info["pid"])],
+                capture_output=True,
+                check=False,
+            )
+        else:
+            os.kill(int(info["pid"]), signal.SIGKILL)
         deadline = time.time() + 20
         while time.time() < deadline and not _port_closed(info["port"]):
             time.sleep(0.05)

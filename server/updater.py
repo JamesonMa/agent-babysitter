@@ -643,14 +643,16 @@ def apply_update(
                 if isinstance(fetched, list)
                 else ([fetched] if isinstance(fetched, dict) else [])
             )
+            def _eligible(r: dict[str, Any]) -> bool:
+                if r.get("draft"):
+                    return False
+                tag = str(r.get("tag_name") or r.get("name") or "")
+                if channel != "beta" and (r.get("prerelease") or is_prerelease(tag)):
+                    return False
+                return parse_version(_release_version(r)) == parse_version(want)
+
             match = next(
-                (
-                    r
-                    for r in raw_list
-                    if isinstance(r, dict)
-                    and not r.get("draft")
-                    and parse_version(_release_version(r)) == parse_version(want)
-                ),
+                (r for r in raw_list if isinstance(r, dict) and _eligible(r)),
                 None,
             )
             if match is None:

@@ -78,25 +78,57 @@ class SwarmStore:
         self.tokens_file = self.state_dir / "swarm_tokens.json"
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.swarms: dict[str, Any] = self._load(self.swarms_file, {"swarms": {}})
-        self.swarms.setdefault("swarms", {})
         self.tokens: dict[str, Any] = self._load(self.tokens_file, {})
+        self._normalize_state()
+
+    def _normalize_state(self) -> None:
+        """Drop corrupt entries so one bad row cannot break list/status calls."""
+        raw_swarms = self.swarms.get("swarms")
+        clean_swarms: dict[str, Any] = {}
+        if isinstance(raw_swarms, dict):
+            for sid, swarm in raw_swarms.items():
+                if not isinstance(swarm, dict):
+                    continue
+                members = swarm.get("members")
+                swarm["members"] = (
+                    {k: v for k, v in members.items() if isinstance(v, dict)}
+                    if isinstance(members, dict)
+                    else {}
+                )
+                for key in ("board", "dms"):
+                    items = swarm.get(key)
+                    swarm[key] = (
+                        [item for item in items if isinstance(item, dict)]
+                        if isinstance(items, list)
+                        else []
+                    )
+                clean_swarms[str(sid)] = swarm
+        self.swarms["swarms"] = clean_swarms
+        if not isinstance(self.tokens, dict):
+            self.tokens = {}
+        self.tokens = {k: v for k, v in self.tokens.items() if isinstance(v, dict)}
 
     # -- persistence --
 
     def _load(self, path: Path, default: Any) -> Any:
-        if not path.is_file():
-            return default
         try:
             with path.open("r", encoding="utf-8") as fh:
-                return json.load(fh)
-        except (OSError, json.JSONDecodeError):
-            # Keep a copy of a corrupt file instead of overwriting it later.
-            try:
-                if path.is_file():
-                    path.replace(path.with_name(f"{path.name}.corrupt-{int(time.time())}"))
-            except OSError:
-                pass
+                data = json.load(fh)
+        except FileNotFoundError:
             return default
+        except json.JSONDecodeError:
+            data = None
+        else:
+            if isinstance(data, dict):
+                return data
+            data = None
+        # Keep a copy of a corrupt file (bad JSON or a non-object top level)
+        # instead of overwriting it later.
+        try:
+            path.replace(path.with_name(f"{path.name}.corrupt-{int(time.time())}"))
+        except OSError:
+            pass
+        return default
 
     def _write(self, path: Path, data: Any, mode: int = 0o600) -> None:
         tmp = path.with_suffix(path.suffix + ".tmp")
@@ -117,12 +149,8 @@ class SwarmStore:
         that is already running.
         """
         self.swarms = self._load(self.swarms_file, {"swarms": {}})
-        if not isinstance(self.swarms, dict):
-            self.swarms = {"swarms": {}}
-        self.swarms.setdefault("swarms", {})
         self.tokens = self._load(self.tokens_file, {})
-        if not isinstance(self.tokens, dict):
-            self.tokens = {}
+        self._normalize_state()
 
     # -- swarms --
 
@@ -142,7 +170,10 @@ class SwarmStore:
             "last_activity": now,
             "closed": False,
             "close_reason": None,
-            "turn_budget": max(1, int(turn_budget or DEFAULT_TURN_BUDGET)),
+            "turn_budget": max(
+                1,
+                int(DEFAULT_TURN_BUDGET if turn_budget is None else turn_budget),
+            ),
             "turns_used": 0,
             "members": {},
             "board": [],
@@ -179,7 +210,6 @@ class SwarmStore:
         swarm["closed"] = True
         swarm["close_reason"] = _clip(reason, 200)
         self.post(swarm, "system", f"Swarm closed: {swarm['close_reason']}", kind="system")
-        self.save()
 
     # -- members --
 
@@ -197,6 +227,8 @@ class SwarmStore:
         member_name = _clip(name, 60).strip().lower().replace(" ", "-")
         if not member_name:
             raise SwarmError("A swarm member needs a name.")
+        if member_name == "director":
+            raise SwarmError("'director' is reserved for the owner.")
         if member_name in swarm.get("members", {}):
             raise SwarmError(f"Swarm member '{member_name}' already exists.")
         member = {
@@ -212,7 +244,6 @@ class SwarmStore:
         }
         swarm.setdefault("members", {})[member_name] = member
         self.post(swarm, "system", f"{member_name} joined the swarm.", kind="system")
-        self.save()
         return member
 
     def member(self, swarm: dict[str, Any], name: str) -> dict[str, Any]:
@@ -295,6 +326,7 @@ class SwarmStore:
         recipient: str,
         text: str,
         held: bool = False,
+        trusted: bool = False,
     ) -> dict[str, Any]:
         """Record a direct message.
 
@@ -311,6 +343,8 @@ class SwarmStore:
             "read": False,
             "held": bool(held),
         }
+        if trusted:
+            message["trusted"] = True
         messages = swarm.setdefault("dms", [])
         messages.append(message)
         if len(messages) > MAX_MESSAGES:
@@ -330,6 +364,7 @@ class SwarmStore:
         recipient: str,
         limit: int = 50,
         mark_read: bool = False,
+        unread_only: bool = False,
     ) -> list[dict[str, Any]]:
         """Messages for one recipient, oldest unread first.
 
@@ -339,7 +374,9 @@ class SwarmStore:
         rows = [
             m
             for m in swarm.get("dms", [])
-            if m.get("to") == recipient and not m.get("held")
+            if m.get("to") == recipient
+            and not m.get("held")
+            and not (unread_only and m.get("read"))
         ]
         limit = max(1, int(limit or 50))
         # Unread messages come first, so a limited page never strands them.

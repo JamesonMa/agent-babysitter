@@ -28,13 +28,6 @@ function readJson(path, fallback) {
   return fallback
 }
 
-function isTextlessKind(kind) {
-  return [
-    'approval_paused', 'approval_granted', 'approval_denied', 'approval_granted_no_resume',
-    'mode_change_paused', 'mode_changed', 'mode_change_denied', 'model_switched',
-  ].includes(kind)
-}
-
 function eventText(ev) {
   if (!ev || typeof ev !== 'object') return ''
   if (typeof ev.text === 'string' && ev.text) return ev.text
@@ -102,7 +95,7 @@ function sessionRows(sessionsObj, logsDir) {
       pendingApprovalId: s.pending_approval_id || null,
     })
   }
-  rows.sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)))
+  rows.sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0))
   return rows
 }
 
@@ -162,7 +155,7 @@ function approvalRows(approvalsObj) {
       autoDenied: Boolean(a.auto_denied),
     })
   }
-  rows.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
+  rows.sort((a, b) => (Date.parse(b.createdAt) || 0) - (Date.parse(a.createdAt) || 0))
   return rows
 }
 
@@ -230,7 +223,7 @@ function swarmRows(swarmsObj) {
       turnBudget: Number(s.turn_budget || 0),
     })
   }
-  rows.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
+  rows.sort((a, b) => (Date.parse(b.createdAt) || 0) - (Date.parse(a.createdAt) || 0))
   return rows
 }
 

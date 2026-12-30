@@ -59,6 +59,7 @@ function filePage(name, contentType) {
 const app = new SidecarApp()
 app.page('/', filePage('index.html', 'text/html; charset=utf-8'))
 app.page('/app.js', filePage('app.js', 'application/javascript; charset=utf-8'))
+app.page('/swarm_panel.js', filePage('swarm_panel.js', 'application/javascript; charset=utf-8'))
 app.page('/styles.css', filePage('styles.css', 'text/css; charset=utf-8'))
 
 app.api('/api/state', async () => jsonResponse(await readState(STATE_DIR)), 'GET')

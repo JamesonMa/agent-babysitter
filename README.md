@@ -564,7 +564,13 @@ TODO.md                         status / roadmap checklist
 server/
   babysitter_mcp.py             17-tool MCP stdio proxy
   daemon.py                     loopback daemon + /user/* actions
-  manager.py                    async pool, inbox, approvals, director scoping, webhook, swarms
+  manager.py                    core session pool, spawn/send/turns, director scoping, persistence
+  swarm_ops.py                  swarm members, board, DMs, wakeups, lifecycle
+  approval_ops.py               approval queue (create/list/decide)
+  config_ops.py                 configuration, model reports, updater
+  session_ops.py                status, logs, wait, stop, inbox
+  tool_api.py                   MCP tool + panel action dispatch
+  records.py                    shared compact-record helpers
   swarm.py                      swarm store (members, board, DMs, per-member tokens)
   swarm_cli.py                  worker-facing swarm CLI
   models.py                     backend detection + cost-aware model policy
@@ -572,7 +578,7 @@ server/
   updater.py                    GitHub auto-updater (check/apply/status)
   policy.py                     risky-action approval rules
   paths.py                      shared state-dir resolution
-sidecars/board/                 Background Agents sidecar UI
+sidecars/board/                 Background Agents sidecar UI (app.js, swarm_panel.js, styles.css, state.mjs, main.mjs)
 hooks/register.tsx              Claude Code TUI panel
 scripts/
   install_agents.py             cross-agent installer + doctor
@@ -582,19 +588,20 @@ tests/                          Python + Node test suites
 
 ### Running tests
 
-206 tests (Python 3.13 / Node 24):
+236 tests (Python 3.13 / Node 24):
 
 ```bash
 python tests/test_babysitter.py     # 38 tests: policy, modes, daemon, MCP e2e
-python tests/test_v2.py             # 137 tests: providers/models, updater security, director scoping, inbox, installer, board assets, swarms
+python tests/test_v2.py             # 157 tests: providers/models, updater security, director scoping, inbox, installer, board assets, swarms
 python tests/test_swarm_http.py     # 3 tests: worker CLI over the real daemon HTTP surface
-node --test sidecars/board/state.test.mjs sidecars/board/daemon_api.test.mjs sidecars/board/board_v2.test.mjs sidecars/board/swarm_panel.test.mjs   # 28 tests
+node --test sidecars/board/state.test.mjs sidecars/board/daemon_api.test.mjs sidecars/board/board_v2.test.mjs sidecars/board/swarm_panel.test.mjs   # 38 tests
 ```
 
 Useful checks before opening a PR:
 
 ```bash
 node --check sidecars/board/app.js
+node --check sidecars/board/swarm_panel.js
 python -m py_compile server/*.py scripts/install_agents.py tests/*.py
 python scripts/install_agents.py --list
 python scripts/install_agents.py --dry-run --all

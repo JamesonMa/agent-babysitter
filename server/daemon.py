@@ -240,9 +240,16 @@ class Daemon:
         # `live` counts: a swarm member is idle but resumable, and its peers
         # must still be able to reach it. Without this the daemon would exit
         # after its idle window and silently kill the swarm.
+        # This runs on the watcher thread while the manager mutates `sessions`
+        # on the event-loop thread; take a snapshot and treat a mid-mutation
+        # read as active so the watcher never dies on a dict-size race.
+        try:
+            sessions = list(self.manager.sessions.values())
+        except RuntimeError:
+            return True
         return any(
             str(s.get("status")) in ("queued", "running", "waiting_approval", "live")
-            for s in self.manager.sessions.values()
+            for s in sessions
         )
 
     def _should_exit_idle(self, now: float | None = None) -> bool:
@@ -255,9 +262,14 @@ class Daemon:
     def _watch_idle(self) -> None:
         while True:
             time.sleep(5)
-            self._sweep_idle_swarms()
-            if self._should_exit_idle():
-                break
+            try:
+                self._sweep_idle_swarms()
+                if self._should_exit_idle():
+                    break
+            except Exception:
+                # A single bad tick must not kill the watcher: idle swarms
+                # would then never be swept and the daemon could pin forever.
+                continue
         self._cleanup()
         os._exit(0)
 
