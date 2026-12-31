@@ -3,6 +3,28 @@
 
 // --- swarms --------------------------------------------------------------
 
+// Rich message body when process_view.js is loaded (browser); plain text in
+// the small test harness where only this file's functions are lifted.
+function swarmRichText(text, cls, openKey) {
+  const value = String(text || '')
+  if (typeof appendRichText !== 'function' || typeof document === 'undefined'
+    || typeof document.createTextNode !== 'function') {
+    return el('div', cls, value)
+  }
+  if (typeof processIsLong === 'function' && processIsLong(value)) {
+    const details = el('details', 'long-block ' + cls)
+    details.dataset.openKey = openKey || ''
+    details.append(el('summary', 'long-summary', 'Show full message'))
+    const body = el('div', 'long-body rich')
+    appendRichText(body, value)
+    details.append(body)
+    return details
+  }
+  const node = el('div', cls, '')
+  appendRichText(node, value)
+  return node
+}
+
 function currentSwarm() {
   if (!state.swarms.length) return null
   return state.swarms.find(s => s.swarmId === state.selectedSwarm) || state.swarms[0]
@@ -222,7 +244,7 @@ function renderSwarmPanel() {
       head.append(el('span', 'swarm-post-time', shortTime(msg.at)))
       if (outgoing && !msg.read) head.append(el('span', 'swarm-pending', 'queued'))
       line.append(head)
-      line.append(el('div', 'swarm-post-text', msg.text))
+      line.append(swarmRichText(msg.text, 'swarm-post-text', 'dm:' + (msg.id || msg.at)))
       thread.append(line)
     }
     const last = messages[messages.length - 1]
@@ -249,7 +271,7 @@ function renderSwarmPanel() {
     head.append(el('span', 'swarm-post-author', post.author))
     head.append(el('span', 'swarm-post-time', shortTime(post.at)))
     line.append(head)
-    line.append(el('div', 'swarm-post-text', post.text))
+    line.append(swarmRichText(post.text, 'swarm-post-text', 'post:' + (post.id || post.at)))
     board.append(line)
   }
   host.append(board)
@@ -265,7 +287,7 @@ function renderSwarmPanel() {
       head.append(el('span', 'swarm-post-author', msg.from + ' → ' + msg.to))
       head.append(el('span', 'swarm-post-time', shortTime(msg.at)))
       line.append(head)
-      line.append(el('div', 'swarm-post-text', msg.text))
+      line.append(swarmRichText(msg.text, 'swarm-post-text', 'dm:' + (msg.id || msg.at)))
       team.append(line)
     }
     host.append(team)
@@ -286,7 +308,7 @@ function renderSwarmPanel() {
       head.append(el('span', 'swarm-post-author', msg.from))
       head.append(el('span', 'swarm-post-time', shortTime(msg.at)))
       line.append(head)
-      line.append(el('div', 'swarm-post-text', msg.text))
+      line.append(swarmRichText(msg.text, 'swarm-post-text', 'dm:' + (msg.id || msg.at)))
       dms.append(line)
     }
     host.append(dms)

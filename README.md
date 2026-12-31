@@ -338,6 +338,10 @@ Both talk to the same daemon, but their workers are isolated:
 
 **Non-blocking by design:** the director is instructed never to call `babysitter_wait` unless the user explicitly demands it — use `babysitter_inbox` instead.
 
+**Lean toolset for Metered directors:** set `BABYSITTER_TOOLSET=core` in the MCP server env to expose only the 8-tool delegate/check loop (`spawn`, `send`, `status`, `inbox`, `logs`, `stop`, `approvals`, `decide`) — ~5.9 KB of schema instead of ~13.5 KB. The installer sets this for Antigravity; `BABYSITTER_TOOLSET=full` (default) keeps all 17 tools.
+
+**Worker usage ledger and caps:** terminal provider events (Claude `result`, Codex `turn.completed`, OpenCode `step_finish`) report token usage and cost when available; sessions accumulate totals plus a per-UTC-day bucket shown in `babysitter_status`, `babysitter_swarm` status, the board drawer, and result cards. Configure `session_token_cap`, `daily_token_cap`, `session_cost_cap`, `daily_cost_cap` via `babysitter_config` (0 = unlimited); caps are checked before each new prompt/DM and the refused turn reports the cap reached. Providers that do not report usage show unknown.
+
 ---
 
 ## Swarm mode — workers that talk to each other
@@ -578,7 +582,7 @@ server/
   updater.py                    GitHub auto-updater (check/apply/status)
   policy.py                     risky-action approval rules
   paths.py                      shared state-dir resolution
-sidecars/board/                 Background Agents sidecar UI (app.js, swarm_panel.js, styles.css, state.mjs, main.mjs)
+sidecars/board/                 Background Agents sidecar UI (app.js, process_view.js, swarm_panel.js, styles.css, state.mjs, main.mjs)
 hooks/register.tsx              Claude Code TUI panel
 scripts/
   install_agents.py             cross-agent installer + doctor
@@ -588,13 +592,13 @@ tests/                          Python + Node test suites
 
 ### Running tests
 
-237 tests (Python 3.13 / Node 24):
+246 tests (Python 3.13 / Node 24):
 
 ```bash
 python tests/test_babysitter.py     # 38 tests: policy, modes, daemon, MCP e2e
-python tests/test_v2.py             # 158 tests: providers/models, updater security, director scoping, inbox, installer, board assets, swarms
+python tests/test_v2.py             # 161 tests: providers/models, updater security, director scoping, inbox, installer, board assets, swarms
 python tests/test_swarm_http.py     # 3 tests: worker CLI over the real daemon HTTP surface
-node --test sidecars/board/state.test.mjs sidecars/board/daemon_api.test.mjs sidecars/board/board_v2.test.mjs sidecars/board/swarm_panel.test.mjs   # 38 tests
+node --test sidecars/board/state.test.mjs sidecars/board/daemon_api.test.mjs sidecars/board/board_v2.test.mjs sidecars/board/swarm_panel.test.mjs sidecars/board/process_view.test.mjs   # 44 tests
 ```
 
 Useful checks before opening a PR:
@@ -602,6 +606,7 @@ Useful checks before opening a PR:
 ```bash
 node --check sidecars/board/app.js
 node --check sidecars/board/swarm_panel.js
+node --check sidecars/board/process_view.js
 python -m py_compile server/*.py scripts/install_agents.py tests/*.py
 python scripts/install_agents.py --list
 python scripts/install_agents.py --dry-run --all

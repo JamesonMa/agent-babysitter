@@ -5,10 +5,10 @@
   "description": "Fire-and-forget multi-agent orchestrator: spawn headless workers across 27 coding-agent CLIs (Claude Code, Codex, OpenCode, Kimi, MiniMax, Gemini, Copilot CLI, Cursor, ...), route tasks to cheap model tiers automatically, monitor them through a non-blocking inbox and a live Background Agents board, or run them as a swarm that shares a board and messages each other directly.",
   "author": "JamesonMa",
   "repository": "https://github.com/JamesonMa/agent-babysitter",
+  "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Delegate mechanical refactors and test runs to cheap workers in the background and report the session IDs",
     "Show my agent providers, detected backends, and which model each tier will use",
-    "Check the babysitter inbox for finished or failed background work",
-    "Check for Agent Babysitter updates from GitHub"
+    "Check the babysitter inbox for finished or failed background work"
   ]
 }

@@ -322,6 +322,10 @@ TOOLS: list[dict[str, Any]] = [
                 "max_turns": {"type": "integer", "description": "Per-session turn cap (0 = unlimited)."},
                 "swarm_turn_budget": {"type": "integer", "description": "Swarm wake-up budget (default 40)."},
                 "swarm_idle_timeout": {"type": "integer", "description": "Quiet seconds before a swarm closes (default 1800)."},
+                "session_token_cap": {"type": "integer", "description": "Per-session token cap (0=unlimited)."},
+                "daily_token_cap": {"type": "integer", "description": "Daily token cap across sessions (0=unlimited)."},
+                "session_cost_cap": {"type": "number", "description": "Per-session USD cost cap when reported (0=unlimited)."},
+                "daily_cost_cap": {"type": "number", "description": "Daily USD cost cap when reported (0=unlimited)."},
                 "director_defaults": {
                     "type": "object",
                     "description": "Per-director defaults: tier, cwd, default_mode, max_concurrent; null clears.",
@@ -430,6 +434,29 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
 ]
+
+
+# Antigravity directors usually only need the core delegate/check loop; the
+# full toolset stays the default for other clients and for admin/swarm work.
+CORE_TOOL_NAMES = (
+    "babysitter_spawn",
+    "babysitter_send",
+    "babysitter_status",
+    "babysitter_inbox",
+    "babysitter_logs",
+    "babysitter_stop",
+    "babysitter_approvals",
+    "babysitter_decide",
+)
+
+
+def active_tools() -> list[dict[str, Any]]:
+    """Tools exposed to the client for the configured toolset profile."""
+    toolset = (os.environ.get("BABYSITTER_TOOLSET") or "full").strip().lower()
+    if toolset in ("core", "minimal", "lite"):
+        core = set(CORE_TOOL_NAMES)
+        return [tool for tool in TOOLS if tool.get("name") in core]
+    return TOOLS
 
 
 def _write_message(payload: dict[str, Any]) -> None:
@@ -635,7 +662,7 @@ def main() -> None:
                 continue
 
             if method == "tools/list":
-                _write_message({"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}})
+                _write_message({"jsonrpc": "2.0", "id": req_id, "result": {"tools": active_tools()}})
                 continue
 
             if method == "tools/call":

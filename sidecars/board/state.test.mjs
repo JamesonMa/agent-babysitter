@@ -204,3 +204,41 @@ test('mixed-precision timestamps sort chronologically', async () => {
   const s = await readState(dir)
   assert.deepEqual(s.sessions.map(r => r.id), ['newer', 'older'])
 })
+
+test('structured log events keep category, tool, turn, and log stamps', async () => {
+  const dir = mkTmp('baby-')
+  mkdirSync(join(dir, 'logs'))
+  writeFileSync(join(dir, 'sessions.json'), JSON.stringify({
+    ses_p: { id: 'ses_p', provider: 'codex', status: 'running', updated_at: '2026-12-30T00:00:00Z' },
+  }))
+  const lines = [
+    { ts: '1', kind: 'prompt', category: 'prompt', turn: 1, text: 'fix it' },
+    { ts: '2', kind: 'item.completed', category: 'tool', turn: 1, text: '', tool: { name: 'command', detail: 'npm test', status: 'ok' } },
+    { ts: '3', kind: 'assistant', category: 'assistant', turn: 1, text: 'done' },
+  ]
+  writeFileSync(join(dir, 'logs', 'ses_p.jsonl'), lines.map(l => JSON.stringify(l)).join('\n') + '\n')
+  const log = stateModule.readLogLines(dir, 'ses_p', 10)
+  assert.equal(log[1].category, 'tool')
+  assert.equal(log[1].tool.name, 'command')
+  assert.equal(log[1].tool.detail, 'npm test')
+  assert.equal(log[1].turn, 1)
+  assert.equal(log[2].category, 'assistant')
+  const s = await readState(dir)
+  assert.ok(s.logSizes.ses_p, 'state carries a log change stamp')
+  assert.equal(s.sessions[0].phase, 'Responding')
+})
+
+test('exposes session usage to the board', async () => {
+  const dir = mkTmp('baby-')
+  writeFileSync(join(dir, 'sessions.json'), JSON.stringify({
+    ses_u: {
+      id: 'ses_u', provider: 'claude', status: 'completed',
+      usage: { input_tokens: 100, output_tokens: 20, cache_read_tokens: 5, cost_usd: 0.004 },
+    },
+  }))
+  const s = await readState(dir)
+  assert.deepEqual(s.sessions[0].usage, {
+    inputTokens: 100, outputTokens: 20, cacheReadTokens: 5, cacheWriteTokens: 0,
+    totalTokens: 125, costUsd: 0.004,
+  })
+})

@@ -45,6 +45,7 @@ class ProviderSpec:
     post_args: tuple[str, ...] = ()
     mode_flags_first: bool = False
     npm_candidates: tuple[str, ...] = ()
+    extra_binary_dirs: tuple[str, ...] = ()
     install_hint: str = ""
     session_dirs: tuple[str, ...] = ()
     experimental: bool = False
@@ -253,14 +254,21 @@ _CORE_SPECS: tuple[ProviderSpec, ...] = (
         display_name="Antigravity CLI (agy)",
         binaries=("agy",),
         aliases=("antigravity", "anti-gravity"),
-        modes=(("default", ()), ("plan", ("--plan",)), ("auto", ("--auto",))),
+        modes=(
+            ("default", ()),
+            ("plan", ("--mode", "plan")),
+            ("edits", ("--mode", "accept-edits")),
+            ("auto", ("--mode", "auto")),
+        ),
         default_mode="default",
         prompt_flag=("-p",),
         model_flag=("--model",),
+        effort_flag=("--effort",),
         resume_flag=("--resume",),
-        install_hint="Install Google Antigravity; its CLI binary is `agy`.",
+        extra_binary_dirs=(".gemini/bin",),
+        install_hint="Install Google Antigravity; its CLI binary is `agy` (run `agy install` to add it to PATH).",
         experimental=True,
-        capabilities=("headless", "resume", "model"),
+        capabilities=("headless", "resume", "model", "effort"),
     ),
     ProviderSpec(
         name="gemini",
@@ -818,6 +826,23 @@ def _env_cli_override(provider: str) -> list[str] | None:
     return parts or None
 
 
+def _resolve_extra_binary_dir(canonical: str, spec: ProviderSpec) -> list[str] | None:
+    """Find a CLI in provider-specific home directories (for example ~/.gemini/bin/agy)."""
+    for rel_dir in spec.extra_binary_dirs:
+        base = Path.home() / rel_dir
+        for binary in spec.binaries:
+            suffixes = (".exe", ".cmd", ".bat", "") if os.name == "nt" else ("",)
+            for suffix in suffixes:
+                candidate = base / (binary + suffix)
+                if not candidate.is_file():
+                    continue
+                if os.name == "nt" and suffix in (".cmd", ".bat"):
+                    return _resolve_batch_or_raise(canonical, str(candidate))
+                if os.name == "nt" or os.access(candidate, os.X_OK):
+                    return [str(candidate)]
+    return None
+
+
 def resolve_cli_prefix(provider: str) -> list[str]:
     """Return the native executable prefix for a provider, avoiding .ps1 issues."""
     canonical = normalize_provider(provider)
@@ -860,6 +885,9 @@ def resolve_cli_prefix(provider: str) -> list[str]:
                     if found.lower().endswith((".cmd", ".bat")):
                         return _resolve_batch_or_raise(canonical, found)
                     return [found]
+        extra = _resolve_extra_binary_dir(canonical, spec)
+        if extra:
+            return extra
         hint = f" Install it with: {spec.install_hint}" if spec.install_hint else ""
         raise FileNotFoundError(
             f"CLI executable for '{canonical}' not found on PATH.{hint}"
@@ -869,6 +897,9 @@ def resolve_cli_prefix(provider: str) -> list[str]:
         found = shutil.which(binary)
         if found:
             return [found]
+    extra = _resolve_extra_binary_dir(canonical, spec)
+    if extra:
+        return extra
     hint = f" Install it with: {spec.install_hint}" if spec.install_hint else ""
     raise FileNotFoundError(
         f"CLI executable for '{canonical}' not found on PATH.{hint}"
@@ -1029,14 +1060,14 @@ def parse_stream_line(provider: str, raw_line: str) -> dict[str, Any]:
     """Parse one stdout line from a headless CLI into a normalized event dict."""
     line = raw_line.strip()
     if not line:
-        return {"kind": "empty", "text": "", "raw": raw_line}
+        return {"kind": "empty", "category": "system", "text": "", "raw": raw_line}
     try:
         obj = json.loads(line)
     except json.JSONDecodeError:
-        return {"kind": "text", "text": line, "raw": line}
+        return {"kind": "text", "category": "assistant", "text": line, "raw": line}
 
     if not isinstance(obj, dict):
-        return {"kind": "json", "text": line, "data": obj}
+        return {"kind": "json", "category": "assistant", "text": line, "data": obj}
 
     session_id = (
         obj.get("session_id")
@@ -1055,10 +1086,15 @@ def parse_stream_line(provider: str, raw_line: str) -> dict[str, Any]:
 
     text = _extract_text(obj)
     event_type = str(obj.get("type") or obj.get("event") or "json")
+    tool = _extract_tool_event(obj)
+    usage = _extract_usage_event(obj, event_type)
     return {
         "kind": event_type,
         "session_id": session_id,
         "text": text,
+        "category": _category_for_event(event_type, tool, text),
+        **({"tool": tool} if tool else {}),
+        **({"usage": usage} if usage else {}),
         "data": obj,
     }
 
@@ -1116,6 +1152,241 @@ def _extract_text(obj: dict[str, Any], _depth: int = 0) -> str:
                     return nested
 
     return ""
+
+
+def _tool_text(value: Any, limit: int = 240) -> str:
+    """Compact one tool detail for a structured log event."""
+    if isinstance(value, dict):
+        for key in ("command", "cmd", "file_path", "filePath", "path", "pattern", "query", "url", "description"):
+            if isinstance(value.get(key), str) and value[key].strip():
+                value = value[key]
+                break
+        else:
+            parts = [f"{k}={v}" for k, v in list(value.items())[:3] if isinstance(v, (str, int, float))]
+            value = ", ".join(parts)
+    text = str(value or "").strip().replace("\r", "")
+    if len(text) > limit:
+        text = text[:limit].rstrip() + "…"
+    return text
+
+
+def _extract_tool_event(obj: dict[str, Any]) -> dict[str, Any] | None:
+    """Best-effort tool call/result metadata from a provider stream event."""
+    msg = obj.get("message")
+    if isinstance(msg, dict) and isinstance(msg.get("content"), list):
+        for block in msg["content"]:
+            if not isinstance(block, dict):
+                continue
+            btype = str(block.get("type") or "")
+            if btype == "tool_use":
+                args = block.get("input") if isinstance(block.get("input"), dict) else {}
+                return {
+                    "name": str(block.get("name") or "tool"),
+                    "detail": _tool_text(args),
+                }
+            if btype == "tool_result":
+                content = block.get("content")
+                detail = _extract_text({"content": content}) if isinstance(content, list) else content
+                return {
+                    "name": str(block.get("tool_name") or block.get("name") or "tool result"),
+                    "detail": _tool_text(detail),
+                    "status": "error" if block.get("is_error") else "ok",
+                }
+
+    item = obj.get("item")
+    if isinstance(item, dict):
+        itype = str(item.get("type") or "").lower()
+        is_tool = any(
+            marker in itype
+            for marker in ("command", "tool", "mcp", "file_change", "file-change", "web_search", "patch", "exec")
+        )
+        if is_tool:
+            name = str(
+                item.get("tool")
+                or item.get("name")
+                or ("command" if "command" in itype else "file change" if "file" in itype else itype or "tool")
+            )
+            detail = ""
+            for key in ("command", "query", "path", "url"):
+                if isinstance(item.get(key), str) and item[key].strip():
+                    detail = item[key]
+                    break
+            if not detail and isinstance(item.get("changes"), list):
+                paths = [
+                    str(c.get("path") or c.get("file") or "")
+                    for c in item["changes"]
+                    if isinstance(c, dict)
+                ]
+                detail = ", ".join(p for p in paths if p)
+            status = "ok"
+            exit_code = item.get("exit_code")
+            raw_status = str(item.get("status") or "").lower()
+            if raw_status in ("failed", "error") or (exit_code not in (None, 0)):
+                status = "error"
+            elif raw_status in ("running", "in_progress", "pending"):
+                status = "running"
+            elif raw_status in ("", "completed", "success"):
+                status = "ok"
+            return {"name": name, "detail": _tool_text(detail), "status": status}
+
+    for source in (
+        obj.get("payload") if isinstance(obj.get("payload"), dict) else None,
+        obj.get("part") if isinstance(obj.get("part"), dict) else None,
+    ):
+        if not isinstance(source, dict):
+            continue
+        stype = str(source.get("type") or "").lower()
+        if "tool" in stype:
+            name = str(source.get("tool") or source.get("name") or "tool")
+            state_obj = source.get("state") if isinstance(source.get("state"), dict) else {}
+            input_obj = source.get("input") if isinstance(source.get("input"), dict) else {}
+            if not input_obj and isinstance(state_obj.get("input"), dict):
+                input_obj = state_obj["input"]
+            detail = ""
+            for candidate in (input_obj, state_obj):
+                for key in ("command", "cmd", "filePath", "file_path", "path", "query", "url"):
+                    if isinstance(candidate.get(key), str) and candidate[key].strip():
+                        detail = candidate[key]
+                        break
+                if detail:
+                    break
+            if not detail:
+                raw = source.get("output") or state_obj.get("output") or source.get("text") or ""
+                detail = raw if isinstance(raw, str) else ""
+            raw_status = str(state_obj.get("status") or source.get("status") or "").lower()
+            status = "ok"
+            if raw_status in ("error", "failed") or source.get("is_error"):
+                status = "error"
+            elif raw_status in ("running", "pending", "in_progress"):
+                status = "running"
+            return {"name": name, "detail": _tool_text(detail), "status": status}
+
+    return None
+
+
+_USAGE_EVENT_HINTS = ("result", "turn.completed", "session.completed", "step_finish", "usage", "final")
+
+
+def _normalize_usage(raw: Any) -> dict[str, Any] | None:
+    """Normalize provider token usage/cost fields into one small dict."""
+    if not isinstance(raw, dict):
+        return None
+
+    def num(*keys: str) -> int:
+        for key in keys:
+            val = raw.get(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                return int(val)
+        return 0
+
+    cache = raw.get("cache") if isinstance(raw.get("cache"), dict) else {}
+    inp = num("input_tokens", "inputTokens", "prompt_tokens", "promptTokens", "input")
+    out = num("output_tokens", "outputTokens", "completion_tokens", "completionTokens", "output", "reasoning")
+    cached_subset = num("cached_input_tokens", "cachedInputTokens")
+    if cached_subset:
+        # OpenAI/Codex prompt tokens include cached tokens; keep them separate
+        # so the total is not double-counted.
+        cr = cached_subset
+        inp = max(0, inp - cached_subset)
+    else:
+        cr = num(
+            "cache_read_input_tokens", "cache_read_tokens", "cacheReadInputTokens",
+        )
+        if not cr and isinstance(cache.get("read"), (int, float)):
+            cr = int(cache["read"])
+    cw = num("cache_creation_input_tokens", "cache_creation_tokens", "cacheWriteInputTokens")
+    if not cw and isinstance(cache.get("write"), (int, float)):
+        cw = int(cache["write"])
+    total = inp + out + cr + cw
+    if total <= 0:
+        total = num("total_tokens", "totalTokens")
+    if total <= 0:
+        return None
+    usage: dict[str, Any] = {
+        "input_tokens": inp,
+        "output_tokens": out,
+        "cache_read_tokens": cr,
+        "cache_write_tokens": cw,
+        "total_tokens": total,
+    }
+    for key in ("total_cost_usd", "cost_usd", "cost"):
+        val = raw.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
+            usage["cost_usd"] = float(val)
+            break
+    return usage
+
+
+def _extract_usage_event(obj: dict[str, Any], event_type: str) -> dict[str, Any] | None:
+    """Best-effort usage/cost from a terminal provider event (no double counting)."""
+    et = str(event_type or "").lower()
+    terminal = (
+        any(hint in et for hint in _USAGE_EVENT_HINTS)
+        or "total_cost_usd" in obj
+        or "cost_usd" in obj
+    )
+    if not terminal:
+        return None
+    candidates: list[tuple[Any, Any]] = []
+    for key in ("usage", "token_usage", "tokens"):
+        if isinstance(obj.get(key), dict):
+            candidates.append((obj[key], obj.get("cost_usd", obj.get("total_cost_usd"))))
+    for nested_key in ("payload", "data", "event", "message"):
+        nested = obj.get(nested_key)
+        if isinstance(nested, dict):
+            for key in ("usage", "token_usage", "tokens"):
+                if isinstance(nested.get(key), dict):
+                    candidates.append((nested[key], nested.get("cost_usd", nested.get("total_cost_usd"))))
+    part = obj.get("part")
+    if isinstance(part, dict):
+        for key in ("tokens", "usage", "token_usage"):
+            if isinstance(part.get(key), dict):
+                candidates.append((part[key], part.get("cost", part.get("cost_usd"))))
+    top_cost = obj.get("total_cost_usd", obj.get("cost_usd"))
+    for raw, local_cost in candidates:
+        usage = _normalize_usage(raw)
+        if not usage:
+            continue
+        if "cost_usd" not in usage:
+            for source in (top_cost, local_cost):
+                if isinstance(source, (int, float)) and not isinstance(source, bool) and source >= 0:
+                    usage["cost_usd"] = float(source)
+                    break
+        return usage
+    return None
+
+
+def _category_for_event(kind: str, tool: dict[str, Any] | None, text: str) -> str:
+    """Normalized event category used by the board's process view."""
+    if tool:
+        return "tool"
+    key = str(kind or "").lower()
+    if key == "prompt":
+        return "prompt"
+    if key == "stderr":
+        return "stderr"
+    if key in ("error", "failed", "failure") or key.endswith(".error") or key.endswith("_error"):
+        return "error"
+    if key in ("result", "final", "final_result") or key.endswith(".result") or key.endswith("_result"):
+        return "result"
+    if key in (
+        "approval_paused", "approval_granted", "approval_denied",
+        "approval_granted_no_resume", "mode_change_paused", "mode_changed",
+        "mode_change_denied", "model_switched", "routing",
+    ):
+        return "gate"
+    if key == "item.completed":
+        return "assistant" if text else "system"
+    if key in ("assistant", "text", "message", "agent_message", "assistant.message", "response", "reply"):
+        return "assistant" if text else "system"
+    if (
+        key in ("system", "status", "thread.started", "turn.started", "turn.completed")
+        or key.endswith(".started")
+        or key.endswith(".completed")
+        or key.endswith(".delta")
+    ):
+        return "system"
+    return "assistant" if text else "system"
 
 
 def _read_jsonl_summary(path: Path, max_head_lines: int = 8, tail_bytes: int = 16384) -> dict[str, Any]:

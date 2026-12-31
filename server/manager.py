@@ -31,10 +31,12 @@ import swarm as swarm_mod
 from approval_ops import ApprovalMixin
 from config_ops import ConfigMixin
 from records import (
+    USAGE_KEYS,
     _compact_approval,
     _compact_session,
     _counts_line,
     _session_line,
+    _usage_values,
     _utc_now,
 )
 from session_ops import SessionOpsMixin
@@ -93,6 +95,10 @@ class SessionManager(SwarmMixin, ApprovalMixin, ConfigMixin, SessionOpsMixin, To
         self.config.setdefault("director_defaults", {})
         self.config.setdefault("swarm_turn_budget", swarm_mod.DEFAULT_TURN_BUDGET)
         self.config.setdefault("swarm_idle_timeout", swarm_mod.DEFAULT_IDLE_TIMEOUT)
+        self.config.setdefault("session_token_cap", 0)
+        self.config.setdefault("daily_token_cap", 0)
+        self.config.setdefault("session_cost_cap", 0.0)
+        self.config.setdefault("daily_cost_cap", 0.0)
         self._load_custom_providers()
         self._write_provider_catalog()
         self.sessions: dict[str, dict[str, Any]] = self._load_json(self.sessions_file, default={})
@@ -289,6 +295,76 @@ class SessionManager(SwarmMixin, ApprovalMixin, ConfigMixin, SessionOpsMixin, To
 
         threading.Thread(target=_post, name="babysitter-notify", daemon=True).start()
 
+    def _record_usage(self, session: dict[str, Any], usage: dict[str, Any]) -> None:
+        """Accumulate reported worker token/cost usage on the session (per UTC day)."""
+        if not isinstance(usage, dict):
+            return
+        day = _utc_now()[:10]
+        existing = session.get("usage") if isinstance(session.get("usage"), dict) else {}
+        totals = _usage_values(existing)
+        by_day = existing.get("by_day") if isinstance(existing.get("by_day"), dict) else {}
+        day_totals = _usage_values(by_day.get(day))
+        for key in USAGE_KEYS:
+            value = max(0, int(usage.get(key) or 0))
+            totals[key] = int(totals.get(key, 0)) + value
+            day_totals[key] = int(day_totals.get(key, 0)) + value
+        cost = usage.get("cost_usd")
+        if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost > 0:
+            totals["cost_usd"] = float(totals.get("cost_usd") or 0.0) + float(cost)
+            day_totals["cost_usd"] = float(day_totals.get("cost_usd") or 0.0) + float(cost)
+        for bucket in (totals, day_totals):
+            bucket["total_tokens"] = sum(int(bucket.get(key) or 0) for key in USAGE_KEYS)
+        by_day[day] = day_totals
+        session["usage"] = {**totals, "by_day": by_day}
+        session["updated_at"] = _utc_now()
+        self._save_sessions()
+
+    def _daily_usage(self, day: str | None = None) -> dict[str, Any]:
+        day = day or _utc_now()[:10]
+        totals: dict[str, Any] = {key: 0 for key in USAGE_KEYS}
+        totals["total_tokens"] = 0
+        totals["cost_usd"] = 0.0
+        for sess in self.sessions.values():
+            usage = sess.get("usage") if isinstance(sess.get("usage"), dict) else {}
+            by_day = usage.get("by_day") if isinstance(usage.get("by_day"), dict) else {}
+            vals = _usage_values(by_day.get(day))
+            for key in USAGE_KEYS:
+                totals[key] = int(totals.get(key, 0)) + int(vals.get(key, 0))
+            totals["total_tokens"] += int(vals.get("total_tokens", 0))
+            totals["cost_usd"] = float(totals.get("cost_usd", 0.0)) + float(vals.get("cost_usd", 0.0))
+        return totals
+
+    def _check_usage_caps(self, session: dict[str, Any] | None = None) -> None:
+        """Refuse a new turn once a configured token/cost cap is reached."""
+        cfg = self.config
+        if session is not None:
+            usage = _usage_values(session.get("usage"))
+            session_token_cap = int(cfg.get("session_token_cap") or 0)
+            if session_token_cap > 0 and usage["total_tokens"] >= session_token_cap:
+                raise RuntimeError(
+                    f"Session {session.get('id')} reached session_token_cap={session_token_cap} "
+                    f"({usage['total_tokens']} tokens); raise it via babysitter_config or start a new session."
+                )
+            session_cost_cap = float(cfg.get("session_cost_cap") or 0)
+            if session_cost_cap > 0 and usage["cost_usd"] >= session_cost_cap:
+                raise RuntimeError(
+                    f"Session {session.get('id')} reached session_cost_cap=${session_cost_cap:.4f} "
+                    f"(${usage['cost_usd']:.4f}); raise it via babysitter_config or start a new session."
+                )
+        daily = self._daily_usage()
+        daily_token_cap = int(cfg.get("daily_token_cap") or 0)
+        if daily_token_cap > 0 and daily["total_tokens"] >= daily_token_cap:
+            raise RuntimeError(
+                f"Daily token cap reached ({daily['total_tokens']} >= {daily_token_cap}); "
+                "raise daily_token_cap via babysitter_config."
+            )
+        daily_cost_cap = float(cfg.get("daily_cost_cap") or 0)
+        if daily_cost_cap > 0 and daily["cost_usd"] >= daily_cost_cap:
+            raise RuntimeError(
+                f"Daily cost cap reached (${daily['cost_usd']:.4f} >= ${daily_cost_cap:.4f}); "
+                "raise daily_cost_cap via babysitter_config."
+            )
+
     @staticmethod
     def _norm_director(director: str | None) -> str | None:
         value = str(director or "").strip().lower()
@@ -370,6 +446,7 @@ class SessionManager(SwarmMixin, ApprovalMixin, ConfigMixin, SessionOpsMixin, To
                 or self._default_mode(provider)
             )
             providers.mode_flags(provider, requested_mode)
+        self._check_usage_caps(None)
         for idx, spec in enumerate(tasks):
             raw_provider = str(spec.get("provider", "claude")).strip().lower()
             provider = providers.normalize_provider(raw_provider)
@@ -441,6 +518,8 @@ class SessionManager(SwarmMixin, ApprovalMixin, ConfigMixin, SessionOpsMixin, To
                 session_id,
                 {
                     "kind": "prompt",
+                    "category": "prompt",
+                    "turn": 1,
                     "text": prompt,
                     "model": model,
                     "tier": decision.get("tier"),
@@ -668,15 +747,21 @@ class SessionManager(SwarmMixin, ApprovalMixin, ConfigMixin, SessionOpsMixin, To
                         session["external_session_id"] = event["session_id"]
                     if event.get("text"):
                         session["last_message"] = event["text"][:1000]
+                    if event.get("usage"):
+                        self._record_usage(session, event["usage"])
                     session["updated_at"] = _utc_now()
-                    self._append_log(
-                        session_id,
-                        {
-                            "kind": event["kind"],
-                            "text": event.get("text", ""),
-                            "session_id": event.get("session_id"),
-                        },
-                    )
+                    entry: dict[str, Any] = {
+                        "kind": event["kind"],
+                        "category": event.get("category") or "system",
+                        "turn": int(session.get("turns", 0)),
+                        "text": event.get("text", ""),
+                        "session_id": event.get("session_id"),
+                    }
+                    if event.get("tool"):
+                        entry["tool"] = event["tool"]
+                    if event.get("usage"):
+                        entry["usage"] = event["usage"]
+                    self._append_log(session_id, entry)
                 self._save_sessions()
 
             stderr_chunks: list[str] = []
@@ -690,7 +775,15 @@ class SessionManager(SwarmMixin, ApprovalMixin, ConfigMixin, SessionOpsMixin, To
                     txt = raw_bytes.decode("utf-8", errors="replace").rstrip()
                     if txt:
                         stderr_chunks.append(txt)
-                        self._append_log(session_id, {"kind": "stderr", "text": txt})
+                        self._append_log(
+                            session_id,
+                            {
+                                "kind": "stderr",
+                                "category": "stderr",
+                                "turn": int(session.get("turns", 0)),
+                                "text": txt,
+                            },
+                        )
 
             await asyncio.gather(_read_stdout(), _read_stderr())
             rc = await proc.wait()
@@ -786,14 +879,27 @@ class SessionManager(SwarmMixin, ApprovalMixin, ConfigMixin, SessionOpsMixin, To
             session["updated_at"] = _utc_now()
             self._append_log(
                 session_id,
-                {"kind": "system", "text": "", "session_id": sid, "model": model},
+                {
+                    "kind": "system",
+                    "category": "system",
+                    "turn": int(session.get("turns", 0)),
+                    "text": "",
+                    "session_id": sid,
+                    "model": model,
+                },
             )
             text = f"mock[{model or 'default'}]: {prompt}"
             session["last_message"] = text[:1000]
             session["updated_at"] = _utc_now()
             self._append_log(
                 session_id,
-                {"kind": "assistant", "text": text, "session_id": sid},
+                {
+                    "kind": "assistant",
+                    "category": "assistant",
+                    "turn": int(session.get("turns", 0)),
+                    "text": text,
+                    "session_id": sid,
+                },
             )
             session["exit_code"] = 0
             if session.get("swarm_id"):
@@ -857,6 +963,7 @@ class SessionManager(SwarmMixin, ApprovalMixin, ConfigMixin, SessionOpsMixin, To
                 swarm = self.swarm_store.find(str(session.get("swarm_id")))
                 if not swarm or swarm.get("closed"):
                     raise RuntimeError("This swarm is closed; start a new swarm to continue.")
+            self._check_usage_caps(session)
             if session.get("status") in ("queued", "running"):
                 raise RuntimeError(
                     f"Session {session_id} is currently {session['status']}; "
@@ -894,6 +1001,7 @@ class SessionManager(SwarmMixin, ApprovalMixin, ConfigMixin, SessionOpsMixin, To
             provider = providers.normalize_provider(provider)
             if not providers.is_supported(provider):
                 raise ValueError(f"Unsupported provider: {provider}")
+            self._check_usage_caps(None)
             session_mode = mode or self._default_mode(provider)
             providers.mode_flags(provider, session_mode)
             explicit_model = model or self.config.get("default_models", {}).get(provider)
@@ -1000,7 +1108,13 @@ class SessionManager(SwarmMixin, ApprovalMixin, ConfigMixin, SessionOpsMixin, To
 
         self._append_log(
             session_id,
-            {"kind": "prompt", "text": prompt, "model": session.get("model")},
+            {
+                "kind": "prompt",
+                "category": "prompt",
+                "turn": int(session.get("turns", 0)) + 1,
+                "text": prompt,
+                "model": session.get("model"),
+            },
         )
 
         decision = self._evaluate_prompt(prompt, session["cwd"])

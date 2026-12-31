@@ -712,6 +712,33 @@ class ProviderRegistryTests(unittest.TestCase):
             self.assertEqual(providers.normalize_provider(alias), canonical, alias)
             self.assertTrue(providers.is_supported(alias), alias)
 
+    def test_agy_uses_real_modes_effort_and_home_bin_dir(self) -> None:
+        with mock.patch("providers.resolve_cli_prefix", return_value=["agy"]):
+            self.assertEqual(providers.mode_flags("agy", "plan"), ["--mode", "plan"])
+            self.assertEqual(providers.mode_flags("agy", "edits"), ["--mode", "accept-edits"])
+            self.assertEqual(providers.mode_flags("agy", "auto"), ["--mode", "auto"])
+            cmd = providers.build_command(
+                "agy", "hi", ".", model="gemini-helium-high", effort="xhigh",
+                external_session_id="conv-1", mode="plan",
+            )
+        self.assertEqual(
+            cmd.argv,
+            ["agy", "--mode", "plan", "--model", "gemini-helium-high",
+             "--effort", "xhigh", "--resume", "conv-1", "-p", "hi"],
+        )
+        home = Path(tempfile.mkdtemp(prefix="baby-agy-"))
+        try:
+            binary = home / ".gemini" / "bin" / ("agy.exe" if os.name == "nt" else "agy")
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b"")
+            if os.name != "nt":
+                binary.chmod(0o755)
+            with mock.patch.object(providers.Path, "home", return_value=home), \
+                    mock.patch("providers.shutil.which", return_value=None):
+                self.assertEqual(providers.resolve_cli_prefix("antigravity"), [str(binary)])
+        finally:
+            shutil.rmtree(home, ignore_errors=True)
+
     def test_every_declared_mode_has_flags_and_refusals(self) -> None:
         for name in providers.list_provider_names():
             modes = providers.available_modes(name)
@@ -846,6 +873,51 @@ class ProviderRegistryTests(unittest.TestCase):
         plain = providers.parse_stream_line("kimi", "plain stdout line")
         self.assertEqual(plain["kind"], "text")
         self.assertEqual(plain["text"], "plain stdout line")
+        self.assertEqual(plain["category"], "assistant")
+        claude_tool = providers.parse_stream_line(
+            "claude",
+            json.dumps({
+                "type": "assistant",
+                "message": {"content": [{"type": "tool_use", "name": "Bash", "input": {"command": "ls -la"}}]},
+            }),
+        )
+        self.assertEqual(claude_tool["category"], "tool")
+        self.assertEqual(claude_tool["tool"]["name"], "Bash")
+        self.assertEqual(claude_tool["tool"]["detail"], "ls -la")
+        codex_tool = providers.parse_stream_line(
+            "codex",
+            json.dumps({"type": "item.completed", "item": {"type": "command_execution", "command": "pytest", "exit_code": 0}}),
+        )
+        self.assertEqual(codex_tool["category"], "tool")
+        self.assertEqual(codex_tool["tool"]["detail"], "pytest")
+        claude_result = providers.parse_stream_line(
+            "claude",
+            json.dumps({
+                "type": "result", "result": "done",
+                "usage": {"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 2},
+                "total_cost_usd": 0.0123,
+            }),
+        )
+        self.assertEqual(claude_result["usage"]["total_tokens"], 17)
+        self.assertAlmostEqual(claude_result["usage"]["cost_usd"], 0.0123)
+        codex_result = providers.parse_stream_line(
+            "codex",
+            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 20, "cached_input_tokens": 4, "output_tokens": 6}}),
+        )
+        self.assertEqual(codex_result["usage"]["input_tokens"], 16)
+        self.assertEqual(codex_result["usage"]["cache_read_tokens"], 4)
+        self.assertEqual(codex_result["usage"]["total_tokens"], 26)
+        opencode_result = providers.parse_stream_line(
+            "opencode",
+            json.dumps({"type": "step_finish", "part": {"tokens": {"input": 5, "output": 3, "cache": {"read": 1}}, "cost": 0.002}}),
+        )
+        self.assertEqual(opencode_result["usage"]["total_tokens"], 9)
+        self.assertEqual(opencode_result["usage"]["cache_read_tokens"], 1)
+        self.assertAlmostEqual(opencode_result["usage"]["cost_usd"], 0.002)
+        # Non-terminal events must not be counted as usage.
+        self.assertNotIn("usage", providers.parse_stream_line(
+            "claude", json.dumps({"type": "assistant", "usage": {"input_tokens": 5, "output_tokens": 1}}),
+        ))
         self.assertEqual(providers.parse_stream_line("x", "   ")["kind"], "empty")
 
     def test_catalog_and_provider_info(self) -> None:
@@ -1387,6 +1459,58 @@ class ManagerV2Tests(unittest.TestCase):
             await asyncio.sleep(0.02)
         raise AssertionError(f"session {sid} never reached {wanted}: {m.sessions.get(sid)}")
 
+    def test_usage_ledger_and_token_cost_caps(self) -> None:
+        async def main() -> None:
+            m = SessionManager(state_dir=self.state)
+            spawned = await m.spawn([{"provider": "mock", "prompt": "one", "cwd": str(self.work)}])
+            sid = spawned["sessions"][0]["id"]
+            await self._wait_status(m, sid, ("completed",))
+            session = m.sessions[sid]
+            m._record_usage(session, {
+                "input_tokens": 60, "output_tokens": 40,
+                "cache_read_tokens": 5, "cost_usd": 0.25,
+            })
+            self.assertEqual(session["usage"]["total_tokens"], 105)
+            self.assertAlmostEqual(session["usage"]["cost_usd"], 0.25)
+            status = m.status(session_id=sid)
+            self.assertEqual(status["session"]["usage"]["total_tokens"], 105)
+            self.assertIn("tokens=105", status["summary"])
+            self.assertIn("cost=$0.2500", status["summary"])
+
+            with self.assertRaises(ValueError):
+                await m.update_config(session_token_cap=-1)
+            with self.assertRaises(ValueError):
+                await m.update_config(daily_cost_cap=-0.1)
+
+            await m.update_config(session_token_cap=100, session_cost_cap=0.2)
+            with self.assertRaises(RuntimeError) as token_err:
+                await m.send("again", session_id=sid, trusted=True)
+            self.assertIn("session_token_cap", str(token_err.exception))
+            await m.update_config(session_token_cap=300, session_cost_cap=0.2)
+            with self.assertRaises(RuntimeError) as cost_err:
+                await m.send("again", session_id=sid, trusted=True)
+            self.assertIn("session_cost_cap", str(cost_err.exception))
+
+            await m.update_config(session_token_cap=1000, session_cost_cap=1.0, daily_token_cap=105)
+            with self.assertRaises(RuntimeError) as daily_token_err:
+                await m.spawn([{"provider": "mock", "prompt": "two", "cwd": str(self.work)}])
+            self.assertIn("Daily token cap", str(daily_token_err.exception))
+            await m.update_config(daily_token_cap=1000, daily_cost_cap=0.25)
+            with self.assertRaises(RuntimeError) as daily_cost_err:
+                await m.spawn([{"provider": "mock", "prompt": "two", "cwd": str(self.work)}])
+            self.assertIn("Daily cost cap", str(daily_cost_err.exception))
+
+            await m.update_config(daily_token_cap=1000, daily_cost_cap=1.0)
+            resumed = await m.send("next", session_id=sid, trusted=True)
+            self.assertTrue(resumed["summary"].startswith("Session"))
+            await self._wait_status(m, sid, ("completed",))
+            doc = json.loads((self.state / "sessions.json").read_text(encoding="utf-8"))
+            self.assertEqual(doc[sid]["usage"]["input_tokens"], 60)
+            self.assertEqual(len(doc[sid]["usage"]["by_day"]), 1)
+            await m.shutdown()
+
+        asyncio.run(main())
+
     def test_spawn_is_non_blocking_with_bounded_pool(self) -> None:
         async def main() -> None:
             m = SessionManager(state_dir=self.state)
@@ -1779,6 +1903,15 @@ class McpV2Tests(unittest.TestCase):
         text = raw["result"]["content"][0]["text"]
         self.assertTrue(text.startswith('{"summary":'), text[:60])
         self.assertNotIn("\n", text)
+        # BABYSITTER_TOOLSET=core exposes only the delegate/check loop and
+        # keeps the director's schema tax small.
+        import babysitter_mcp as mcp_module
+        self.assertEqual(len(mcp_module.active_tools()), 17)
+        with mock.patch.dict(os.environ, {"BABYSITTER_TOOLSET": "core"}):
+            core_tools = mcp_module.active_tools()
+        self.assertEqual({t["name"] for t in core_tools}, set(mcp_module.CORE_TOOL_NAMES))
+        self.assertEqual(len(core_tools), 8)
+        self.assertLess(len(json.dumps(core_tools, ensure_ascii=False)), 7000)
         self.assertIn("tier", tools["babysitter_send"]["inputSchema"]["properties"])
         self.assertIn("model_policy", tools["babysitter_config"]["inputSchema"]["properties"])
         self.assertIn("director_defaults", tools["babysitter_config"]["inputSchema"]["properties"])
@@ -2462,11 +2595,16 @@ class InstallerTests(unittest.TestCase):
         ag = self.home / ".gemini/config/plugins/agent-babysitter"
         self.assertTrue((ag / "server/babysitter_mcp.py").is_file())
         ag_cfg = json.loads((ag / "mcp_config.json").read_text(encoding="utf-8"))
-        self.assertEqual(ag_cfg["mcpServers"]["agent-babysitter"]["command"], self.python)
-        self.assertTrue(ag_cfg["mcpServers"]["agent-babysitter"]["args"][0].endswith("babysitter_mcp.py"))
-        self.assertEqual(ag_cfg["mcpServers"]["agent-babysitter"]["env"]["BABYSITTER_DIRECTOR"], "antigravity")
-        self.assertEqual(ag_cfg["mcpServers"]["agent-babysitter"]["env"]["BABYSITTER_STATE_DIR"], shared_state_str)
+        ag_entry = ag_cfg["mcpServers"]["babysitter"]
+        self.assertEqual(ag_entry["command"], self.python)
+        self.assertTrue(ag_entry["args"][0].endswith("babysitter_mcp.py"))
+        self.assertEqual(ag_entry["env"]["BABYSITTER_DIRECTOR"], "antigravity")
+        self.assertEqual(ag_entry["env"]["BABYSITTER_STATE_DIR"], shared_state_str)
         self.assertFalse((ag / ".claude").exists())
+        # Claude-only files are left out of the Antigravity plugin tree.
+        self.assertFalse((ag / ".mcp.json").exists())
+        self.assertFalse((ag / "hooks").exists())
+        self.assertTrue((ag / "assets/logo.svg").is_file())
         ag_providers = json.loads((shared_state / "providers.json").read_text(encoding="utf-8"))
         ag_names = {p["name"] for p in ag_providers["providers"]}
         self.assertGreaterEqual(len(ag_names), 25)
@@ -2601,6 +2739,7 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(self._run(args), 0)
         cl = self.home / ".claude/skills/agent-babysitter/.mcp.json"
         ag = self.home / ".gemini/config/plugins/agent-babysitter/mcp_config.json"
+        server_names = {cl: "agent-babysitter", ag: "babysitter"}
         for path in (cl, ag):
             data = json.loads(path.read_text(encoding="utf-8"))
             data["mcpServers"]["other"] = {"command": "x"}
@@ -2609,7 +2748,7 @@ class InstallerTests(unittest.TestCase):
         for path in (cl, ag):
             servers = json.loads(path.read_text(encoding="utf-8"))["mcpServers"]
             self.assertIn("other", servers)
-            self.assertIn("agent-babysitter", servers)
+            self.assertIn(server_names[path], servers)
 
         # A Codex table with a trailing comment is not swallowed.
         codex = self.home / ".codex/config.toml"
@@ -3842,7 +3981,8 @@ class BoardAssetTests(unittest.TestCase):
     HTML = (PLUGIN_DIR / "sidecars" / "board" / "index.html").read_text(encoding="utf-8")
     APP_JS = (PLUGIN_DIR / "sidecars" / "board" / "app.js").read_text(encoding="utf-8")
     SWARM_JS = (PLUGIN_DIR / "sidecars" / "board" / "swarm_panel.js").read_text(encoding="utf-8")
-    JS = APP_JS + "\n" + SWARM_JS
+    PROCESS_JS = (PLUGIN_DIR / "sidecars" / "board" / "process_view.js").read_text(encoding="utf-8")
+    JS = APP_JS + "\n" + SWARM_JS + "\n" + PROCESS_JS
     STATE_JS = (PLUGIN_DIR / "sidecars" / "board" / "state.mjs").read_text(encoding="utf-8")
 
     @staticmethod
@@ -3932,6 +4072,17 @@ class BoardAssetTests(unittest.TestCase):
                 self._contrast(tokens["ab-warning-on"], tokens["ab-warning"]), 4.5,
                 f"{name} warning button contrast",
             )
+            for key in ("ab-turn-bg", "ab-tool-bg", "ab-code-bg", "ab-gate-bg"):
+                self.assertIn(key, tokens, f"{name} missing process token {key}")
+            self.assertGreaterEqual(
+                self._contrast(tokens["ab-code-fg"], tokens["ab-code-bg"]), 4.5,
+                f"{name} code foreground contrast",
+            )
+            for bg_key in ("ab-turn-bg", "ab-tool-bg", "ab-gate-bg"):
+                self.assertGreaterEqual(
+                    self._contrast(tokens["ab-fg"], tokens[bg_key]), 4.5,
+                    f"{name} foreground on {bg_key}",
+                )
 
     def test_every_provider_has_badge_rule(self) -> None:
         for name in providers.list_provider_names():
@@ -3974,13 +4125,32 @@ class BoardAssetTests(unittest.TestCase):
         # Theme detection must not sniff body background luminance anymore.
         self.assertNotIn("getComputedStyle(document.body).backgroundColor", self.JS)
         # JS syntax check.
-        for script in ("app.js", "swarm_panel.js"):
+        for script in ("app.js", "swarm_panel.js", "process_view.js"):
             proc = subprocess.run(["node", "--check", str(PLUGIN_DIR / "sidecars" / "board" / script)], capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         proc = subprocess.run(["node", "--check", str(PLUGIN_DIR / "sidecars" / "board" / "state.mjs")], capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         proc = subprocess.run(["node", "--check", str(PLUGIN_DIR / "sidecars" / "board" / "main.mjs")], capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_process_timeline_is_wired_through_the_board(self) -> None:
+        # The process drawer loads the timeline renderer before the swarm panel
+        # and app, serves it, and uses structured log fields + filters.
+        self.assertIn('src="/process_view.js"', self.HTML)
+        self.assertLess(self.HTML.index('/process_view.js'), self.HTML.index('/swarm_panel.js'))
+        main_js = (PLUGIN_DIR / "sidecars" / "board" / "main.mjs").read_text(encoding="utf-8")
+        self.assertIn("/process_view.js", main_js)
+        self.assertIn("patchProcessView", self.APP_JS)
+        self.assertIn("process-filter", self.APP_JS)
+        self.assertIn("process-timeline", self.PROCESS_JS)
+        self.assertIn("splitCodeFences", self.PROCESS_JS)
+        self.assertIn("classifyProcessEvent", self.APP_JS)
+        self.assertIn("--ab-turn-bg", self.CSS)
+        self.assertIn(".process-controls", self.CSS)
+        self.assertIn(".ev-tool", self.CSS)
+        self.assertIn("logSizes", self.STATE_JS)
+        self.assertIn("usage-pill", self.APP_JS)
+        self.assertIn("ev-usage", self.PROCESS_JS)
 
     def test_main_sidecar_forwards_update_actions(self) -> None:
         main_js = (PLUGIN_DIR / "sidecars" / "board" / "main.mjs").read_text(encoding="utf-8")

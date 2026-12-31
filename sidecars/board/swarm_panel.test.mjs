@@ -130,6 +130,7 @@ async function buildPanel(state, postActionImpl) {
   const postAction = postActionImpl || (async () => ({ ok: true, data: { summary: 'sent' } }))
 
   const src = [
+    extract('swarmRichText'),
     extract('currentSwarm'),
     extract('swarmPresence'),
     extract('swarmThreadMessages'),

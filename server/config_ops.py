@@ -36,6 +36,10 @@ class ConfigMixin:
         director_defaults: dict[str, Any] | None = None,
         swarm_turn_budget: int | None = None,
         swarm_idle_timeout: int | None = None,
+        session_token_cap: int | None = None,
+        daily_token_cap: int | None = None,
+        session_cost_cap: float | None = None,
+        daily_cost_cap: float | None = None,
         trusted: bool = True,
     ) -> dict[str, Any]:
         """Get or update manager configuration atomically (validate first)."""
@@ -127,6 +131,23 @@ class ConfigMixin:
             if idle < 0:
                 raise ValueError("swarm_idle_timeout must be >= 0 seconds.")
             new_config["swarm_idle_timeout"] = idle
+        for name, value in (("session_token_cap", session_token_cap), ("daily_token_cap", daily_token_cap)):
+            if value is not None:
+                cap = int(value)
+                if isinstance(value, bool) or cap < 0:
+                    raise ValueError(f"{name} must be >= 0 (0 means unlimited).")
+                new_config[name] = cap
+        for name, value in (("session_cost_cap", session_cost_cap), ("daily_cost_cap", daily_cost_cap)):
+            if value is not None:
+                if isinstance(value, bool):
+                    raise ValueError(f"{name} must be a number >= 0 (0 means unlimited).")
+                try:
+                    cap = float(value)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"{name} must be a number >= 0 (0 means unlimited).") from exc
+                if cap < 0 or cap != cap or cap == float("inf"):
+                    raise ValueError(f"{name} must be a number >= 0 (0 means unlimited).")
+                new_config[name] = cap
         if director_defaults is not None:
             if not isinstance(director_defaults, dict):
                 raise ValueError("director_defaults must be an object.")

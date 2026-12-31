@@ -58,9 +58,9 @@ Legend: `[x]` shipped & tested, `[~]` partially shipped, `[ ]` deferred.
 
 ## 6. Testing — DONE
 - [x] `tests/test_babysitter.py` — 38 tests (policy, modes, daemon, MCP e2e).
-- [x] `tests/test_v2.py` — 158 tests (routing, providers, updater, inbox/webhook, stress 120 tasks, installer all agents/doctor, board assets/contrast, swarms, MCP config scopes).
+- [x] `tests/test_v2.py` — 161 tests (routing, providers, updater, inbox/webhook, stress 120 tasks, installer all agents/doctor, board assets/contrast, swarms, MCP config scopes).
 - [x] `tests/test_swarm_http.py` — 3 tests (worker CLI over the real daemon HTTP surface).
-- [x] Node tests — 38 tests (`state.test.mjs`, `daemon_api.test.mjs`, `board_v2.test.mjs`, `swarm_panel.test.mjs`). Total: 237 tests (38 + 158 + 3 + 38).
+- [x] Node tests — 44 tests (`state.test.mjs`, `daemon_api.test.mjs`, `board_v2.test.mjs`, `swarm_panel.test.mjs`, `process_view.test.mjs`). Total: 246 tests (38 + 161 + 3 + 44).
 - [x] Repeated full runs green; compile/syntax checks green.
 - [x] Real browser verification of the board via headless Chrome (light/dark at-rest computed styles, screenshots, theme persistence, keyboard nav, approve, update install, logs, legend, search).
 
@@ -123,3 +123,17 @@ Legend: `[x]` shipped & tested, `[~]` partially shipped, `[ ]` deferred.
 - Log responses now default to 20 events and clip each event's text to 500 chars; swarm `board`/`inbox` default to 10 items and clip text to 1000 chars; wake context includes up to 5 posts clipped to 800 chars. Full text stays on disk.
 - Refactor: `SessionManager` split into mixins (`swarm_ops`, `approval_ops`, `config_ops`, `session_ops`, `tool_api`, `records`); Swarm UI split into `sidecars/board/swarm_panel.js`.
 - Tests: 237 (38 + 158 + 3 Python, 38 Node), all passing.
+
+## 13. Board process timeline UI (2026-12-31)
+- Structured log events: provider stream parser extracts `category` + `tool` metadata (Claude/Codex/OpenCode/mock); manager logs `category`, `turn`, and `tool`; `state.mjs::readLogLines` preserves structured fields and falls back for legacy logs; `/api/state` carries `logSizes` so unchanged expanded logs are not refetched every 2s.
+- New `sidecars/board/process_view.js`: turn-grouped timeline (prompt / assistant prose / collapsible tool cards / approval gates / errors / result), safe fenced-code + inline-code rendering, long-message collapse, filter chips (All/Conversation/Tools/Gates/Errors), in-log search, wrap toggle, expand mode, copy transcript, jump-to-newest, load-earlier window, scroll preservation, row phase chip.
+- Swarm messages and board posts reuse the rich text renderer; new `--ab-turn/tool/code/gate-bg` tokens in light + dark palettes with contrast tests.
+- Tests: state + process view Node suites, BoardAsset wiring/contrast/syntax checks; 244 total passing.
+
+## 14. Core-only MCP toolset (2026-12-31)
+- `BABYSITTER_TOOLSET=core` exposes the 8-tool delegate/check loop (`spawn`, `send`, `status`, `inbox`, `logs`, `stop`, `approvals`, `decide`) — 5.9 KB schema vs 13.5 KB full (~56% less). Installer sets it for Antigravity; default remains `full` (17 tools).
+
+## 15. Worker usage ledger and caps (2026-12-31)
+- Terminal stream events extract normalized `usage` tokens/cost (Claude result, Codex turn.completed, OpenCode step_finish; cached-subset handling avoids double counting); unknown providers stay unknown.
+- Manager accumulates session usage totals + per-UTC-day buckets, exposes them in compact sessions, `_session_line`, status, swarm status, board drawer, and process result cards.
+- Config caps `session_token_cap`, `daily_token_cap`, `session_cost_cap`, `daily_cost_cap` (0 = unlimited) validated in `update_config` and enforced before spawn/send/swarm wake; refusals explain which cap was hit. README/CLAUDE updated; tests 246 passing.

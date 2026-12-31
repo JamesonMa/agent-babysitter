@@ -34,6 +34,14 @@ EXCLUDE_SUFFIXES = {".pyc", ".pyo", ".ppt", ".pptx"}
 # Per-agent MCP config files are merged into the user's existing file, never
 # copied from this repo or removed as stale during a tree install.
 PRESERVE_TREE_FILES = {".mcp.json", "mcp_config.json"}
+# Antigravity reads only mcp_config.json, plugin.json, skills/, sidecars/ and
+# hooks.json at the plugin root. Its Claude-only files would be ignored and
+# flagged by `agy plugin validate`, so they are not copied into its tree.
+ANTIGRAVITY_TREE_EXCLUDES = frozenset({".mcp.json", "hooks"})
+# First half of every Antigravity tool name is mcp_<plugin>_<server>_; keeping
+# the server name short leaves room for every babysitter_* tool under the
+# 64-character limit.
+ANTIGRAVITY_SERVER_NAME = "babysitter"
 
 MASTER_DIR_NAME = ".agent-babysitter"
 SKILL_MAX = 40
@@ -432,7 +440,12 @@ def _overlay_dir(src_dir: Path, dest_dir: Path, written: list[str]) -> None:
             pass
 
 
-def _copy_tree(src: Path, dest: Path, dry_run: bool = False) -> list[str]:
+def _copy_tree(
+    src: Path,
+    dest: Path,
+    dry_run: bool = False,
+    extra_excludes: frozenset[str] = frozenset(),
+) -> list[str]:
     """Install the plugin tree in place, skipping caches and preserving state/."""
     written: list[str] = []
     if dry_run:
@@ -440,7 +453,7 @@ def _copy_tree(src: Path, dest: Path, dry_run: bool = False) -> list[str]:
     dest.mkdir(parents=True, exist_ok=True)
     wanted: set[str] = set()
     for entry in src.iterdir():
-        if entry.name in EXCLUDES or entry.name in PRESERVE_TREE_FILES:
+        if entry.name in EXCLUDES or entry.name in PRESERVE_TREE_FILES or entry.name in extra_excludes:
             continue
         target = dest / entry.name
         if entry.is_dir():
@@ -601,12 +614,18 @@ def _read_json_for_merge(path: Path, jsonc: bool = False) -> dict[str, Any]:
     return data
 
 
-def _env_block(director: str | None, state_dir: str | None) -> dict[str, str]:
+def _env_block(
+    director: str | None,
+    state_dir: str | None,
+    toolset: str | None = None,
+) -> dict[str, str]:
     env = {"PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1"}
     if director:
         env["BABYSITTER_DIRECTOR"] = director
     if state_dir:
         env["BABYSITTER_STATE_DIR"] = state_dir
+    if toolset:
+        env["BABYSITTER_TOOLSET"] = toolset
     return env
 
 
@@ -615,11 +634,12 @@ def _mcp_entry(
     script_path: str,
     director: str | None = None,
     state_dir: str | None = None,
+    toolset: str | None = None,
 ) -> dict[str, Any]:
     return {
         "command": python_exe,
         "args": [script_path],
-        "env": _env_block(director, state_dir),
+        "env": _env_block(director, state_dir, toolset),
     }
 
 
@@ -630,12 +650,14 @@ def _write_json_mcp(
     dry_run: bool,
     director: str | None = None,
     state_dir: str | None = None,
+    server_name: str = "agent-babysitter",
+    toolset: str | None = None,
 ) -> None:
     data = _read_json_for_merge(path)
     servers = data.get("mcpServers")
     if not isinstance(servers, dict):
         servers = {}
-    servers["agent-babysitter"] = _mcp_entry(python_exe, script_path, director, state_dir)
+    servers[server_name] = _mcp_entry(python_exe, script_path, director, state_dir, toolset)
     data["mcpServers"] = servers
     _write_text(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n", dry_run)
 
@@ -905,7 +927,8 @@ def install(selected: list[str], home: Path, python_exe: str, dry_run: bool = Fa
         # 1. Full tree copy for agents that host the plugin directly.
         if spec["tree_rel"]:
             dest = _rel_home(home, spec["tree_rel"])
-            _copy_tree(REPO_ROOT, dest, dry_run=dry_run)
+            extra_excludes = ANTIGRAVITY_TREE_EXCLUDES if name == "antigravity" else frozenset()
+            _copy_tree(REPO_ROOT, dest, dry_run=dry_run, extra_excludes=extra_excludes)
             _copy_state_into_shared(dest / "state", shared_state, dry_run=dry_run)
             _write_provider_catalog(dest, dry_run=dry_run, state_dir=shared_state)
             script_path = str(dest / "server" / "babysitter_mcp.py")
@@ -921,6 +944,8 @@ def install(selected: list[str], home: Path, python_exe: str, dry_run: bool = Fa
                     dry_run,
                     director="antigravity",
                     state_dir=shared_state_str,
+                    server_name=ANTIGRAVITY_SERVER_NAME,
+                    toolset="core",
                 )
                 actions.append({"action": "wrote MCP config", "path": str(dest / "mcp_config.json")})
         else:
@@ -992,7 +1017,11 @@ def verify_mcp(python_exe: str, test_script: str, timeout: float = 15.0) -> tupl
     try:
         info = json.loads(lines[0])["result"]["serverInfo"]
         tools = {t["name"] for t in json.loads(lines[1])["result"]["tools"]}
-        needed = {"babysitter_spawn", "babysitter_inbox", "babysitter_providers", "babysitter_update", "babysitter_model"}
+        toolset = (env.get("BABYSITTER_TOOLSET") or "full").strip().lower()
+        if toolset in ("core", "minimal", "lite"):
+            needed = {"babysitter_spawn", "babysitter_send", "babysitter_status", "babysitter_inbox", "babysitter_logs", "babysitter_stop", "babysitter_approvals", "babysitter_decide"}
+        else:
+            needed = {"babysitter_spawn", "babysitter_inbox", "babysitter_providers", "babysitter_update", "babysitter_model"}
         missing = needed - tools
         if missing:
             return False, f"MCP server missing tools: {sorted(missing)}"
@@ -1001,7 +1030,7 @@ def verify_mcp(python_exe: str, test_script: str, timeout: float = 15.0) -> tupl
         return False, f"MCP handshake failed: {exc}"
 
 
-def _doctor_mcp_entry_problem(fmt: str, cfg_path: Path) -> str:
+def _doctor_mcp_entry_problem(fmt: str, cfg_path: Path, server_name: str = "agent-babysitter") -> str:
     """Return a problem description when an MCP config entry cannot launch us."""
     if fmt == "toml":
         try:
@@ -1010,19 +1039,20 @@ def _doctor_mcp_entry_problem(fmt: str, cfg_path: Path) -> str:
             data = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
         except ImportError:
             text = cfg_path.read_text(encoding="utf-8", errors="replace")
-            return "" if "[mcp_servers.agent-babysitter]" in text else "agent-babysitter entry missing in config.toml"
+            marker = f"[mcp_servers.{server_name}]"
+            return "" if marker in text else f"{server_name} entry missing in config.toml"
         except Exception as exc:
             return f"config.toml is not valid TOML: {exc}"
         servers = data.get("mcp_servers") if isinstance(data, dict) else {}
-        entry = servers.get("agent-babysitter") if isinstance(servers, dict) else None
+        entry = servers.get(server_name) if isinstance(servers, dict) else None
     else:
         data = _read_json(cfg_path)
         key = "mcp" if fmt == "opencode" else ("context_servers" if fmt == "zed" else "mcpServers")
         servers = data.get(key) if isinstance(data.get(key), dict) else {}
-        entry = servers.get("agent-babysitter")
+        entry = servers.get(server_name)
     if not isinstance(entry, dict):
         names = {"opencode": "mcp", "zed": "context_servers"}.get(fmt, "mcpServers")
-        return f"agent-babysitter entry missing in {names}"
+        return f"{server_name} entry missing in {names}"
     if fmt == "opencode":
         command = entry.get("command")
         if not isinstance(command, list) or not command or not all(isinstance(c, str) and c for c in command):
@@ -1074,7 +1104,8 @@ def doctor(selected: list[str], home: Path, python_exe: str) -> int:
                 problems.append(f"config missing: {cfg_path}")
             elif spec["config_format"] in ("mcpServers", "opencode", "zed", "toml", "claude-plugin"):
                 fmt_for_doctor = "mcpServers" if spec["config_format"] == "claude-plugin" else spec["config_format"]
-                problem = _doctor_mcp_entry_problem(fmt_for_doctor, cfg_path)
+                server_name = ANTIGRAVITY_SERVER_NAME if name == "antigravity" else "agent-babysitter"
+                problem = _doctor_mcp_entry_problem(fmt_for_doctor, cfg_path, server_name=server_name)
                 if problem:
                     problems.append(problem)
         if spec["skill_rel"] and not _rel_home(home, spec["skill_rel"]).is_file():

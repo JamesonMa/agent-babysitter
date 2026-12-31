@@ -10,7 +10,7 @@ Terminology: the **director** (the "babysitter" in the plugin name) is the agent
 
 Architecture:
 
-- `server/babysitter_mcp.py` — JSON-RPC 2.0 stdio MCP proxy (17 tools). Reads `BABYSITTER_DIRECTOR` from env and forwards every `/rpc` call to the daemon.
+- `server/babysitter_mcp.py` — JSON-RPC 2.0 stdio MCP proxy (17 tools full; `BABYSITTER_TOOLSET=core` exposes the 8 delegate/check tools, which the installer sets for Antigravity). Reads `BABYSITTER_DIRECTOR` from env and forwards every `/rpc` call to the daemon.
 - `server/daemon.py` — loopback HTTP daemon owning all sessions; `/rpc` (model path, gates + director scoping) and `/user/<action>` (panel/user path, trusted).
 - `server/manager.py` — core `SessionManager`: async session pool, spawn/send/turns/stop, director scoping, persistence under `state/`. Its operations are split into mixins: `server/swarm_ops.py` (swarm members/board/DMs/wakeups), `server/approval_ops.py` (approval queue), `server/config_ops.py` (config, model reports, updater), `server/session_ops.py` (status/logs/wait/stop/inbox), `server/tool_api.py` (MCP tool and panel action dispatch); shared compact-record helpers live in `server/records.py`.
 - `server/swarm.py` — swarm store (members, board, DMs, per-member tokens) over `state/swarms.json` + `state/swarm_tokens.json`.
@@ -19,7 +19,7 @@ Architecture:
 - `server/models.py` — backend detection (env, settings, Codex TOML, CC Switch legacy `config.json` + v4 SQLite `cc-switch.db`) and cost-aware routing policy. `DEFAULT_CATALOG` / `KNOWN_MODELS` must hold real, current vendor model ids.
 - `server/updater.py` — GitHub Releases auto-updater (requires published SHA-256 digest, pinned repo, user-only apply, target-version verification, atomic swap with overlay fallback for Windows locks, preserves `state/` + `.claude/` + `.env*`).
 - `server/paths.py` — shared state-dir resolver: env `BABYSITTER_STATE_DIR` > dev checkout `<repo>/state` > shared `~/.agent-babysitter/state` for installed trees/board.
-- `sidecars/board/` — Antigravity "Background agents" web UI (`index.html`, `app.js`, `swarm_panel.js`, `styles.css`, `state.mjs`, `main.mjs`).
+- `sidecars/board/` — Antigravity "Background agents" web UI (`index.html`, `app.js`, `process_view.js`, `swarm_panel.js`, `styles.css`, `state.mjs`, `main.mjs`).
 - `hooks/register.tsx`, `types/index.d.ts` — Claude Code TUI panel + TS contract.
 - `scripts/install_agents.py` — cross-agent installer/doctor (wrappers: `install.ps1`, `install.sh`).
 - `SKILL.md`, `skills/babysitter/SKILL.md` — director playbooks.
@@ -32,11 +32,12 @@ Architecture:
 python tests/test_babysitter.py
 python tests/test_v2.py
 python tests/test_swarm_http.py
-node --test sidecars/board/state.test.mjs sidecars/board/daemon_api.test.mjs sidecars/board/board_v2.test.mjs sidecars/board/swarm_panel.test.mjs
+node --test sidecars/board/state.test.mjs sidecars/board/daemon_api.test.mjs sidecars/board/board_v2.test.mjs sidecars/board/swarm_panel.test.mjs sidecars/board/process_view.test.mjs
 
 # Syntax/compile
 node --check sidecars/board/app.js
 node --check sidecars/board/swarm_panel.js
+node --check sidecars/board/process_view.js
 python -m py_compile server/*.py scripts/install_agents.py tests/*.py
 
 # Installer (writes configs; never installs CLI packages)
@@ -73,6 +74,7 @@ python server/updater.py apply --force
 - **Real CLIs only in `providers.py`**: `chatgpt` is an alias of `codex` (no separate provider); `pi` (`@mariozechner/pi-coding-agent`) and `omp` (`@oh-my-pi/pi-coding-agent`) are separate; Antigravity binary is `agy`; MiniMax is `mcode`; Kimi is `kimi` (`@moonshot-ai/kimi-code`). Don't add GUI-only agents without a real headless CLI as workers. Adapters with less-certain flags stay `experimental=True`.
 - **Director ownership**: sessions carry `director` (from `BABYSITTER_DIRECTOR` env in MCP configs). `status`/`inbox`/`approvals`/`logs`/`send`/`set_mode`/`switch_model`/`stop`/`wait` are scoped to the caller by default; `scope: "all"` widens. `director_defaults` supports per-director `tier`, `cwd`, `default_mode`, `max_concurrent`. Keep installer-written configs setting `BABYSITTER_DIRECTOR`.
 - **Chain-avoidance / review fixes**: `GATED_MODES=("auto",)` gates `set_mode` and `send(mode="auto")`; stopped turns are awaited/cancelled with per-turn tokens; pause transitions set `acknowledged=False`/`finished_at`/webhook; external logs bounded + allowlisted; daemon wait/update timeouts sized per tool and idle-exit only when no active sessions/clients; malformed JSON bodies return structured 400; POSIX state dir 0700 / daemon.json 0600; `_load_json` backs up corrupt files.
+- **Usage ledger and caps**: terminal provider events report normalized `usage` (Claude/Codex/OpenCode; unknown elsewhere); sessions keep totals + `by_day` buckets, shown in status/board/swarm and result cards. Caps `session_token_cap`, `daily_token_cap`, `session_cost_cap`, `daily_cost_cap` (0 = unlimited) are checked before new turns in `spawn`/`send`/`_swarm_wake`; refusals raise/report without breaking the running turn. Cost caps only trigger when a provider reports `cost_usd`.
 - **CSS token namespace**: all board CSS custom properties must use `--ab-*` (e.g. `--ab-muted`, `--ab-p-<provider>`). Antigravity's preload sets host tokens inline on `<html>` (`--muted`, `--border`, `--accent`, `--warning`, `--success`, ...) which otherwise override same-named variables. `body` colors/fonts use `!important` to beat the host inline style. Adding a provider requires: token in light/dark palettes, `.provider-badge[data-provider="<name>"]` rule, provider entry in `providers.py`, and test list updates.
 - **Windows lock safety**: Antigravity keeps a cwd lock on `sidecars/board`. The installer updates files in place (overlay + retries) instead of deleting the tree; the updater falls back from atomic move-swap to overlay when a directory is locked. Never `rmtree` the installed plugin dir blindly; preserve `state/`.
 - **Installer hygiene**: no CLI package `npm install`/`npx` during tests or installs; only write config/skill files. `EXCLUDES` skips `.git`, `state`, `__pycache__`, `node_modules`, `.pytest_cache`, `.claude`, `.ppt/.pptx`. Every generated MCP config gets `BABYSITTER_DIRECTOR` + the same `BABYSITTER_STATE_DIR` (`~/.agent-babysitter/state`); installer seeds shared `providers.json` + `python.json`, and migrates legacy per-tree `state/` into shared state without deleting it. JSON merges strip BOM/support Zed JSONC and abort without overwriting malformed configs; Codex TOML strips both marker-managed and unmarked `[mcp_servers.agent-babysitter*]` tables and validates with `tomllib`.
@@ -83,6 +85,6 @@ python server/updater.py apply --force
 
 ## Workflow expectations
 
-- Run the test suites above after backend/provider/board changes; current expected totals: `test_babysitter.py` 38, `test_v2.py` 158, `test_swarm_http.py` 3, Node 38 (237 total); content-edit docs check only.
+- Run the test suites above after backend/provider/board changes; current expected totals: `test_babysitter.py` 38, `test_v2.py` 161, `test_swarm_http.py` 3, Node 44 (246 total); content-edit docs check only.
 - Keep changes focused; do not install external packages or modify the user's agent configs unless asked.
 - Do not commit generated state, local `.claude/` settings, or the unrelated `.ppt` file (gitignored).

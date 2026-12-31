@@ -1,6 +1,6 @@
 {
   "mcpServers": {
-    "agent-babysitter": {
+    "babysitter": {
       "command": "python",
       "args": [
         "server/babysitter_mcp.py"

@@ -9,7 +9,7 @@ from typing import Any
 
 import providers
 import swarm as swarm_mod
-from records import _utc_now
+from records import _compact_usage, _utc_now
 
 SWARM_RESPONSE_LIMIT = 10
 SWARM_RESPONSE_TEXT_LIMIT = 1000
@@ -344,6 +344,9 @@ class SwarmMixin:
             row = dict(member)
             row["session_status"] = session.get("status") if session else "unknown"
             row["turns"] = session.get("turns") if session else 0
+            usage = _compact_usage(session.get("usage")) if session else None
+            if usage:
+                row["usage"] = usage
             members.append(row)
         members.sort(key=lambda m: str(m.get("name")))
         unread = self.swarm_store.unread_count(swarm, "director")
@@ -629,6 +632,16 @@ class SwarmMixin:
         prompt = self._swarm_wake_prompt(swarm, member, dm_body, cwd)
 
         if not busy:
+            try:
+                self._check_usage_caps(session)
+            except RuntimeError as exc:
+                self.swarm_store.post(
+                    swarm,
+                    "system",
+                    f"{member.get('name')} was not woken: {exc}",
+                    kind="system",
+                )
+                return False
             max_turns = int(self.config.get("max_turns") or 0)
             if max_turns > 0 and int(session.get("turns", 0)) >= max_turns:
                 self.swarm_store.post(

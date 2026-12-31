@@ -140,6 +140,10 @@ class ToolApiMixin:
                 director_defaults=args.get("director_defaults"),
                 swarm_turn_budget=args.get("swarm_turn_budget"),
                 swarm_idle_timeout=args.get("swarm_idle_timeout"),
+                session_token_cap=args.get("session_token_cap"),
+                daily_token_cap=args.get("daily_token_cap"),
+                session_cost_cap=args.get("session_cost_cap"),
+                daily_cost_cap=args.get("daily_cost_cap"),
                 trusted=False,
             )
         if name == "babysitter_inbox":
@@ -297,6 +301,10 @@ class ToolApiMixin:
                 director_defaults=args.get("director_defaults"),
                 swarm_turn_budget=args.get("swarm_turn_budget"),
                 swarm_idle_timeout=args.get("swarm_idle_timeout"),
+                session_token_cap=args.get("session_token_cap"),
+                daily_token_cap=args.get("daily_token_cap"),
+                session_cost_cap=args.get("session_cost_cap"),
+                daily_cost_cap=args.get("daily_cost_cap"),
                 trusted=True,
             )
         if name == "swarm_list":

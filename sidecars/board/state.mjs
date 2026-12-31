@@ -1,6 +1,6 @@
 // Read-only view of the babysitter's on-disk state.
 // Never writes: the server owns these files.
-import { closeSync, fstatSync, openSync, readFileSync, readSync } from 'node:fs'
+import { closeSync, fstatSync, openSync, readFileSync, readSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 
 const TRANSIENT_FS_CODES = new Set(['EBUSY', 'EPERM', 'EACCES'])
@@ -67,6 +67,89 @@ function readTailText(path, maxBytes) {
   }
 }
 
+function fallbackCategory(kind, tool, text) {
+  const k = String(kind || '').toLowerCase()
+  if (tool) return 'tool'
+  if (k === 'prompt') return 'prompt'
+  if (k === 'stderr') return 'stderr'
+  if (k === 'error' || k === 'failed' || k.endsWith('.error')) return 'error'
+  if (k === 'result' || k === 'final' || k.endsWith('.result')) return 'result'
+  if (k === 'approval_paused' || k === 'approval_granted' || k === 'approval_denied'
+    || k === 'approval_granted_no_resume' || k === 'mode_change_paused'
+    || k === 'mode_changed' || k === 'mode_change_denied' || k === 'model_switched'
+    || k === 'routing') return 'gate'
+  if (k === 'assistant' || k === 'text' || k === 'message' || k === 'item.completed'
+    || k === 'assistant.message' || k === 'agent_message') return text ? 'assistant' : 'system'
+  if (k === 'system' || k === 'status' || k.endsWith('.started') || k.endsWith('.completed')) {
+    return 'system'
+  }
+  return text ? 'assistant' : 'system'
+}
+
+function normalizeTool(tool) {
+  if (!tool || typeof tool !== 'object') return null
+  const name = String(tool.name || '').trim()
+  const detail = String(tool.detail || '').trim()
+  if (!name && !detail) return null
+  const out = { name: name || 'tool', detail }
+  if (tool.status && ['ok', 'error', 'running'].includes(String(tool.status))) {
+    out.status = String(tool.status)
+  }
+  return out
+}
+
+function logPhase(logsDir, id) {
+  const text = readTailText(join(logsDir, `${id}.jsonl`), 4096)
+  if (!text) return ''
+  const lines = text.trim().split('\n')
+  for (let i = lines.length - 1; i >= 0; i--) {
+    let ev
+    try { ev = JSON.parse(lines[i]) } catch { continue }
+    if (!ev || typeof ev !== 'object') continue
+    const tool = normalizeTool(ev.tool)
+    const kind = ev.category || fallbackCategory(ev.kind, tool, ev.text)
+    if (kind === 'tool' && tool) return 'Using ' + tool.name
+    if (kind === 'prompt') return 'Starting'
+    if (kind === 'assistant') return 'Responding'
+    if (kind === 'result') return 'Finishing'
+    if (kind === 'gate') return ev.kind === 'approval_paused' ? 'Waiting for approval' : 'Updating mode'
+    if (kind === 'error') return 'Error'
+    if (ev.text) return ''
+  }
+  return ''
+}
+
+function usageRow(usage) {
+  if (!usage || typeof usage !== 'object') return null
+  const input = Math.max(0, Number(usage.input_tokens || 0) || 0)
+  const output = Math.max(0, Number(usage.output_tokens || 0) || 0)
+  const cacheRead = Math.max(0, Number(usage.cache_read_tokens || 0) || 0)
+  const cacheWrite = Math.max(0, Number(usage.cache_write_tokens || 0) || 0)
+  const cost = Math.max(0, Number(usage.cost_usd || 0) || 0)
+  let total = input + output + cacheRead + cacheWrite
+  if (!total) total = Math.max(0, Number(usage.total_tokens || 0) || 0)
+  if (!total && !cost) return null
+  return {
+    inputTokens: input,
+    outputTokens: output,
+    cacheReadTokens: cacheRead,
+    cacheWriteTokens: cacheWrite,
+    totalTokens: total,
+    costUsd: cost,
+  }
+}
+
+function statusPhase(status) {
+  if (status === 'queued') return 'Queued'
+  if (status === 'running') return 'Working'
+  if (status === 'waiting_approval') return 'Waiting for approval'
+  if (status === 'live') return 'Waiting for message'
+  if (status === 'completed') return 'Done'
+  if (status === 'failed') return 'Failed'
+  if (status === 'stopped') return 'Stopped'
+  return ''
+}
+
 function sessionRows(sessionsObj, logsDir) {
   const rows = []
   for (const [id, s] of Object.entries(sessionsObj || {})) {
@@ -75,11 +158,13 @@ function sessionRows(sessionsObj, logsDir) {
     if (!lastMessage && logsDir) {
       lastMessage = logTailText(logsDir, id)
     }
+    const status = s.status || 'unknown'
+    const active = ['queued', 'running', 'waiting_approval', 'live'].includes(status)
     rows.push({
       id: s.id || id,
       name: s.name || '',
       provider: s.provider || '',
-      status: s.status || 'unknown',
+      status,
       mode: s.mode || null,
       model: s.model || '',
       tier: s.tier || '',
@@ -91,6 +176,8 @@ function sessionRows(sessionsObj, logsDir) {
       turns: Number(s.turns || 0),
       exitCode: s.exit_code ?? null,
       lastMessage,
+      phase: active && logsDir ? (logPhase(logsDir, s.id || id) || statusPhase(status)) : statusPhase(status),
+      usage: usageRow(s.usage),
       error: s.error || null,
       pendingApprovalId: s.pending_approval_id || null,
     })
@@ -125,15 +212,39 @@ export function readLogLines(stateDir, sessionId, tail = 60) {
       const ev = JSON.parse(raw)
       if (!ev || typeof ev !== 'object') continue
       const kind = ev.kind || 'event'
+      const tool = normalizeTool(ev.tool)
       const txt = eventText(ev)
-      if (!txt) continue
-      lines.push({ ts: ev.ts || '', kind, text: txt })
+      if (!txt && !tool) continue
+      const out = {
+        ts: ev.ts || '',
+        kind,
+        category: ev.category || fallbackCategory(kind, tool, txt),
+        text: txt,
+      }
+      if (tool) out.tool = tool
+      if (Number.isFinite(Number(ev.turn)) && Number(ev.turn) > 0) out.turn = Number(ev.turn)
+      const usage = usageRow(ev.usage)
+      if (usage) out.usage = usage
+      lines.push(out)
     } catch {
       // skip unparseable line
     }
   }
   if (tail <= 0) return []
   return lines.slice(-tail)
+}
+
+function logSizes(stateDir, sessions) {
+  const sizes = {}
+  for (const row of sessions) {
+    try {
+      const st = statSync(join(stateDir, 'logs', `${row.id}.jsonl`))
+      sizes[row.id] = `${st.size}:${Math.trunc(st.mtimeMs)}`
+    } catch {
+      // no log file yet
+    }
+  }
+  return sizes
 }
 
 function approvalRows(approvalsObj) {
@@ -270,6 +381,7 @@ export async function readState(stateDir) {
     swarms,
     update: updateDoc && typeof updateDoc === 'object' ? updateDoc : null,
     version: readVersion(stateDir),
+    logSizes: logSizes(stateDir, sessions),
     activeSlots: counts.running || 0,
     maxConcurrent: Number.isFinite(Number(config.max_concurrent)) && Number(config.max_concurrent) > 0
       ? Number(config.max_concurrent) : 16,

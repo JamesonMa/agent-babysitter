@@ -84,8 +84,17 @@ const state = {
   error: null,
   actionError: null,
   logErrors: new Map(),
-  logs: new Map(),              // session id -> [{ts, kind, text}]
+  logs: new Map(),              // session id -> [{ts, kind, category, text, tool?, turn?}]
+  logSizes: {},                 // session id -> "size:mtime" from /api/state
+  logLoaded: new Map(),         // session id -> last log stamp fetched
+  logWindow: new Map(),         // session id -> number of tail events to fetch
+  processFilter: 'all',         // all | conversation | tools | gates | errors
+  processSearch: '',
+  processWrap: true,
 }
+
+const DEFAULT_LOG_WINDOW = 120
+const MAX_LOG_WINDOW = 500
 
 let fetchSeq = 0
 let stopAllTimer = null
@@ -319,6 +328,23 @@ function ageText(iso) {
   return Math.floor(hours / 24) + 'd'
 }
 
+function formatTokens(n) {
+  const value = Math.max(0, Number(n) || 0)
+  if (value >= 1000000) return (value / 1000000).toFixed(1) + 'M'
+  if (value >= 1000) return (value / 1000).toFixed(1) + 'k'
+  return String(value)
+}
+
+function usageText(u) {
+  if (!u) return ''
+  const parts = [formatTokens(u.totalTokens || 0) + ' tokens']
+  if (u.inputTokens || u.outputTokens) {
+    parts[0] += ' (in ' + formatTokens(u.inputTokens) + ' / out ' + formatTokens(u.outputTokens) + ')'
+  }
+  if (u.costUsd) parts.push('$' + Number(u.costUsd).toFixed(4))
+  return parts.join(' · ')
+}
+
 function shortTime(iso) {
   if (!iso) return ''
   const d = new Date(iso)
@@ -357,7 +383,7 @@ function inTab(s) {
 function matches(s) {
   if (state.providerFilter !== 'all' && s.provider !== state.providerFilter) return false
   if (!state.query) return true
-  const hay = [s.name, s.id, s.provider, s.director, s.model, s.backend, s.tier, s.status, s.lastMessage, s.error]
+  const hay = [s.name, s.id, s.provider, s.director, s.model, s.backend, s.tier, s.status, s.lastMessage, s.error, s.phase]
     .filter(Boolean)
     .join(' ')
     .toLowerCase()
@@ -526,34 +552,15 @@ async function installUpdate() {
 
 // --- rendering -----------------------------------------------------------
 
-function lineEl(line) {
-  let cls = 'line'
-  let tag = (line.kind || 'event').toUpperCase()
-  if (line.kind === 'prompt') {
-    cls += ' you'
-    tag = 'PROMPT'
-  } else if (line.kind === 'stderr' || line.kind === 'error') {
-    cls += ' bad'
-    tag = line.kind === 'error' ? 'ERR' : 'STDERR'
-  } else if (line.kind === 'result') {
-    const isBad = /error|failed|exit [1-9]/i.test(line.text)
-    cls += isBad ? ' bad' : ' good'
-    tag = 'RESULT'
-  } else if (line.kind === 'assistant') {
-    tag = 'AGENT'
-  } else if (
-    line.kind === 'approval_granted' || line.kind === 'approval_paused' ||
-    line.kind === 'approval_denied' || line.kind === 'mode_change_paused' ||
-    line.kind === 'mode_changed' || line.kind === 'mode_change_denied'
-  ) {
-    tag = 'GATE'
-  }
-
-  const row = el('div', cls)
-  row.append(el('span', 'line-tag', tag))
-  const text = (line.ts ? '[' + shortTime(line.ts) + '] ' : '') + (line.text || '')
-  row.append(el('span', 'line-text', text))
-  return row
+function processTranscriptText(lines) {
+  return (lines || []).map(line => {
+    const ev = classifyProcessEvent(line)
+    const when = ev.ts ? '[' + shortTime(ev.ts) + '] ' : ''
+    if (ev.category === 'tool' && ev.tool) {
+      return when + '[tool:' + ev.tool.name + '] ' + [ev.tool.detail, ev.text].filter(Boolean).join(' ')
+    }
+    return when + '[' + ev.label + '] ' + ev.text
+  }).join('\n')
 }
 
 function patchModeSelect(select, s) {
@@ -683,67 +690,42 @@ function populateActions(actions, getSession) {
   actions.replaceChildren(...nodes)
 }
 
-function lineKey(line) {
-  return (line.ts || '') + '\0' + (line.kind || '') + '\0' + (line.text || '')
-}
-
-function patchLogs(out, countSpan, lines, logError) {
+function patchLogs(out, countSpan, lines, logError, opts = {}) {
   if (logError && lines === undefined) {
     setText(countSpan, 'logs unavailable')
     const tag = 'error:' + logError
     if (out._placeholder !== tag) {
       out._placeholder = tag
-      out._lastKeys = null
-      out.replaceChildren(lineEl({ kind: 'error', text: 'Could not load logs: ' + logError }))
+      out._processSig = null
+      out.replaceChildren(el('div', 'process-empty bad', 'Could not load logs: ' + logError))
     }
-    return
+    return false
   }
   if (lines === undefined) {
     setText(countSpan, 'logs')
     if (out._placeholder !== 'loading') {
       out._placeholder = 'loading'
-      out._lastKeys = null
-      out.replaceChildren(lineEl({ kind: 'event', text: 'Loading output…' }))
+      out._processSig = null
+      out.replaceChildren(el('div', 'process-empty', 'Loading output…'))
     }
-    return
+    return false
   }
 
-  setText(countSpan, lines.length + ' log event(s)')
-  if (lines.length === 0) {
-    if (out._placeholder !== 'empty') {
-      out._placeholder = 'empty'
-      out._lastKeys = null
-      out.replaceChildren(lineEl({ kind: 'event', text: 'No output yet.' }))
-    }
-    return
-  }
-
-  const keys = lines.map(lineKey)
-  const prevKeys = out._lastKeys
-  if (prevKeys && prevKeys.length === keys.length && prevKeys.every((k, i) => k === keys[i])) {
-    return
-  }
-
-  const isAppend = Boolean(
-    prevKeys &&
-    prevKeys.length > 0 &&
-    keys.length > prevKeys.length &&
-    prevKeys.every((k, i) => k === keys[i]),
-  )
-
-  const nearBottom = !prevKeys || prevKeys.length === 0 || (out.scrollHeight - out.scrollTop - out.clientHeight < 24)
-
-  if (isAppend) {
-    for (let i = prevKeys.length; i < lines.length; i++) {
-      out.append(lineEl(lines[i]))
-    }
-  } else {
-    out.replaceChildren(...lines.map(lineEl))
-  }
-
-  out._lastKeys = keys
   out._placeholder = null
-  if (nearBottom) out.scrollTop = out.scrollHeight
+  const visible = filterProcessEvents(lines, opts.filter || 'all', opts.query || '')
+  setText(
+    countSpan,
+    visible.length === lines.length
+      ? lines.length + ' log event(s)'
+      : visible.length + ' of ' + lines.length + ' event(s)',
+  )
+  if (!lines.length) {
+    if (out._placeholder !== 'empty') {
+      out._processSig = null
+    }
+    out._placeholder = 'empty'
+  }
+  return patchProcessView(out, lines, opts)
 }
 
 function patchApproval(row, s, approval) {
@@ -800,27 +782,94 @@ function patchDrawer(row, s) {
 
     const turnsSpan = el('span')
     metaBar.append(turnsSpan)
+    const usageSpan = el('span', 'usage-pill hidden')
+    metaBar.append(usageSpan)
     root.append(metaBar)
 
     const outWrap = el('div', 'output-wrap')
     const outBar = el('div', 'output-bar')
-    const countSpan = el('span')
+    const countSpan = el('span', 'output-count')
     outBar.append(countSpan)
-
-    const copyLogsBtn = el('button', 'copy-logs-btn', 'Copy logs')
-    copyLogsBtn.type = 'button'
-    copyLogsBtn.onclick = () => {
-      const cur = row._session
-      const lines = state.logs.get(cur.id) || []
-      const txt = lines.map(l => `[${l.kind}] ${l.text}`).join('\n')
-      copyText(txt || '(no logs)', 'Copied logs for ' + label(cur))
-    }
-    outBar.append(copyLogsBtn)
+    const jumpBtn = el('button', 'jump-newest hidden', '↓ Newest')
+    jumpBtn.type = 'button'
+    jumpBtn.title = 'Jump to newest events'
+    outBar.append(jumpBtn)
     outWrap.append(outBar)
 
-    const out = el('div', 'output')
+    const controls = el('div', 'process-controls')
+    const filterButtons = new Map()
+    for (const f of PROCESS_FILTERS) {
+      const b = el('button', 'process-filter', f.label)
+      b.type = 'button'
+      b.dataset.filter = f.key
+      b.onclick = () => {
+        state.processFilter = f.key
+        render()
+      }
+      filterButtons.set(f.key, b)
+      controls.append(b)
+    }
+    const searchInput = el('input', 'process-search')
+    searchInput.type = 'search'
+    searchInput.placeholder = 'Search events…'
+    searchInput.setAttribute('aria-label', 'Search process events')
+    searchInput.value = state.processSearch
+    searchInput.oninput = ev => {
+      state.processSearch = ev.target.value
+      render()
+    }
+    controls.append(searchInput)
+
+    const wrapBtn = el('button', 'process-toggle', 'Wrap')
+    wrapBtn.type = 'button'
+    wrapBtn.title = 'Toggle line wrapping'
+    wrapBtn.onclick = () => {
+      state.processWrap = !state.processWrap
+      render()
+    }
+    controls.append(wrapBtn)
+
+    const expandBtn = el('button', 'process-toggle', 'Expand')
+    expandBtn.type = 'button'
+    expandBtn.title = 'Expand or collapse the process view'
+    expandBtn.onclick = () => {
+      const on = outWrap.classList.toggle('expanded')
+      setText(expandBtn, on ? 'Collapse' : 'Expand')
+    }
+    controls.append(expandBtn)
+
+    const earlierBtn = el('button', 'process-toggle load-earlier-btn', 'Load earlier')
+    earlierBtn.type = 'button'
+    earlierBtn.onclick = () => {
+      const cur = row._session
+      const next = Math.min(MAX_LOG_WINDOW, (state.logWindow.get(cur.id) || DEFAULT_LOG_WINDOW) + 200)
+      state.logWindow.set(cur.id, next)
+      loadLogs(cur.id, true).then(render)
+    }
+    controls.append(earlierBtn)
+
+    const copyLogsBtn = el('button', 'copy-logs-btn', 'Copy')
+    copyLogsBtn.type = 'button'
+    copyLogsBtn.title = 'Copy transcript'
+    copyLogsBtn.onclick = () => {
+      const cur = row._session
+      const txt = processTranscriptText(state.logs.get(cur.id) || [])
+      copyText(txt || '(no logs)', 'Copied process for ' + label(cur))
+    }
+    controls.append(copyLogsBtn)
+    outWrap.append(controls)
+
+    const out = el('div', 'output process-output')
     out.dataset.out = s.id
     out.tabIndex = 0
+    out.onscroll = () => {
+      const near = out.scrollHeight - out.scrollTop - out.clientHeight < 24
+      if (near) jumpBtn.classList.add('hidden')
+    }
+    jumpBtn.onclick = () => {
+      out.scrollTop = out.scrollHeight
+      jumpBtn.classList.add('hidden')
+    }
     outWrap.append(out)
     root.append(outWrap)
 
@@ -832,7 +881,9 @@ function patchDrawer(row, s) {
 
     row.append(root)
     refs.drawer = {
-      root, copyIdBtn, cwdSpan, turnsSpan, countSpan, out, modeNote, actionsWrap, actionsSig: '',
+      root, copyIdBtn, cwdSpan, turnsSpan, usageSpan, countSpan, outWrap, outBar, out, jumpBtn,
+      filterButtons, searchInput, wrapBtn, expandBtn, earlierBtn, copyLogsBtn,
+      modeNote, actionsWrap, actionsSig: '',
     }
   }
 
@@ -846,9 +897,32 @@ function patchDrawer(row, s) {
     d.cwdSpan.classList.add('hidden')
   }
   setText(d.turnsSpan, 'turns: ' + s.turns + (s.exitCode !== null ? ' · exit ' + s.exitCode : ''))
+  const usageStr = usageText(s.usage)
+  d.usageSpan.classList.toggle('hidden', !usageStr)
+  if (usageStr) setText(d.usageSpan, usageStr)
   setText(d.modeNote, 'next turn: ' + flagFor(s))
 
-  patchLogs(d.out, d.countSpan, state.logs.get(s.id), state.logErrors.get(s.id))
+  for (const [key, btn] of d.filterButtons) {
+    const on = state.processFilter === key
+    if (btn.getAttribute('aria-pressed') !== String(on)) btn.setAttribute('aria-pressed', String(on))
+    btn.classList.toggle('is-active', on)
+  }
+  if (document.activeElement !== d.searchInput && d.searchInput.value !== state.processSearch) {
+    d.searchInput.value = state.processSearch
+  }
+  d.wrapBtn.classList.toggle('is-active', state.processWrap)
+  d.wrapBtn.setAttribute('aria-pressed', String(state.processWrap))
+  d.out.classList.toggle('nowrap', !state.processWrap)
+  const windowSize = state.logWindow.get(s.id) || DEFAULT_LOG_WINDOW
+  const lines = state.logs.get(s.id)
+  d.earlierBtn.classList.toggle('hidden', windowSize >= MAX_LOG_WINDOW || !lines || lines.length < windowSize)
+
+  const changed = patchLogs(d.out, d.countSpan, lines, state.logErrors.get(s.id), {
+    filter: state.processFilter,
+    query: state.processSearch,
+  })
+  const nearBottom = d.out.scrollHeight - d.out.scrollTop - d.out.clientHeight < 24
+  d.jumpBtn.classList.toggle('hidden', nearBottom || (!changed && lines !== undefined) || !lines)
 
   const actionsSig = `${isActive(s)}|${state.prompting === s.id}|${state.sendingPrompt}`
   if (d.actionsSig !== actionsSig) {
@@ -879,10 +953,11 @@ function createRow(s) {
   const name = el('span', 'name')
   const chip = el('span', 'chip')
   const dir = el('span', 'director-badge hidden')
+  const phase = el('span', 'phase-chip hidden')
   const prov = el('span', 'provider-badge')
   const meta = el('span', 'row-meta')
   const caret = el('span', 'caret')
-  top.append(glyph, name, chip, dir, prov, meta, caret)
+  top.append(glyph, name, chip, dir, phase, prov, meta, caret)
   toggle.append(top)
 
   const preview = el('div', 'row-preview hidden')
@@ -896,7 +971,7 @@ function createRow(s) {
   row.append(head)
 
   row._refs = {
-    head, toggle, glyph, name, chip, dir, prov, meta, caret, preview, modeSelect,
+    head, toggle, glyph, name, chip, dir, phase, prov, meta, caret, preview, modeSelect,
     approvalBox: null, approvalSig: '', drawer: null,
   }
   patchRow(row, s)
@@ -929,6 +1004,9 @@ function patchRow(row, s) {
   const provTitle = [s.provider, s.model ? 'model=' + s.model : '', s.backend ? 'backend=' + s.backend : '',
     s.tier ? 'tier=' + s.tier : ''].filter(Boolean).join(' · ')
   if (r.prov.title !== provTitle) r.prov.title = provTitle
+  const showPhase = Boolean(s.phase) && isActive(s)
+  r.phase.classList.toggle('hidden', !showPhase)
+  if (showPhase) setText(r.phase, s.phase)
   setText(r.meta, ageText(s.updatedAt))
   setText(r.caret, expanded ? '▾' : '▸')
 
@@ -1312,11 +1390,17 @@ function render() {
 
 let pollTimer = null
 
-async function loadLogs(id) {
+async function loadLogs(id, force = false) {
+  const stamp = state.logSizes ? state.logSizes[id] : undefined
+  if (!force && stamp && state.logs.has(id) && state.logLoaded.get(id) === stamp) {
+    return
+  }
   try {
-    const data = await getJson('/api/logs?session=' + encodeURIComponent(id) + '&tail=60')
+    const tail = state.logWindow.get(id) || DEFAULT_LOG_WINDOW
+    const data = await getJson('/api/logs?session=' + encodeURIComponent(id) + '&tail=' + tail)
     state.logs.set(id, data.lines || [])
     state.logErrors.delete(id)
+    if (stamp) state.logLoaded.set(id, stamp)
   } catch (err) {
     state.logErrors.set(id, (err && err.message) || 'request failed')
   }
@@ -1337,6 +1421,7 @@ async function pollOnce() {
     state.swarms = Array.isArray(data.swarms) ? data.swarms : state.swarms
     state.update = data.update || null
     state.version = data.version || state.version
+    state.logSizes = data.logSizes && typeof data.logSizes === 'object' ? data.logSizes : {}
     state.connected = true
     state.error = null
   } catch (err) {
@@ -1347,7 +1432,7 @@ async function pollOnce() {
 
   if (state.connected && state.expanded.size > 0) {
     const ids = [...state.expanded].filter(id => state.sessions.some(s => s.id === id))
-    if (ids.length) await Promise.all(ids.map(loadLogs))
+    if (ids.length) await Promise.all(ids.map(id => loadLogs(id)))
     if (seq !== fetchSeq) return
   }
 

@@ -10,6 +10,38 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+USAGE_KEYS = (
+    "input_tokens",
+    "output_tokens",
+    "cache_read_tokens",
+    "cache_write_tokens",
+)
+
+
+def _usage_values(usage: Any) -> dict[str, Any]:
+    """Normalized token/cost totals from a session usage record."""
+    src = usage if isinstance(usage, dict) else {}
+    vals: dict[str, Any] = {key: max(0, int(src.get(key) or 0)) for key in USAGE_KEYS}
+    total = sum(vals[key] for key in USAGE_KEYS)
+    if total <= 0 and src.get("total_tokens"):
+        total = max(0, int(src.get("total_tokens") or 0))
+    vals["total_tokens"] = total
+    cost = src.get("cost_usd")
+    vals["cost_usd"] = (
+        float(cost)
+        if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost > 0
+        else 0.0
+    )
+    return vals
+
+
+def _compact_usage(usage: Any) -> dict[str, Any] | None:
+    vals = _usage_values(usage)
+    if not vals["total_tokens"] and not vals["cost_usd"]:
+        return None
+    return vals
+
+
 _STATUS_ORDER = (
     "running",
     "waiting_approval",
@@ -44,6 +76,7 @@ def _compact_session(session: dict[str, Any]) -> dict[str, Any]:
         "error": (session.get("error") or "")[:300] or None,
         "swarm_id": session.get("swarm_id"),
         "swarm_member": session.get("swarm_member"),
+        "usage": _compact_usage(session.get("usage")),
     }
 
 
@@ -86,6 +119,11 @@ def _session_line(session: dict[str, Any]) -> str:
         parts.append(f"error={str(session['error'])[:120]}")
     elif session.get("last_message"):
         parts.append(f"last={str(session['last_message'])[:120]}")
+    usage = _compact_usage(session.get("usage"))
+    if usage:
+        parts.append(f"tokens={usage['total_tokens']}")
+        if usage.get("cost_usd"):
+            parts.append(f"cost=${usage['cost_usd']:.4f}")
     return " | ".join(parts)
 
 
