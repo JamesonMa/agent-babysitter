@@ -2,7 +2,7 @@
 
 [![Release](https://img.shields.io/github/v/release/JamesonMa/agent-babysitter?label=release)](https://github.com/JamesonMa/agent-babysitter/releases/latest)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-2.1.1-blue.svg)](VERSION)
+[![Version](https://img.shields.io/badge/version-2.2.0-blue.svg)](VERSION)
 [![Python](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/)
 [![Node](https://img.shields.io/badge/node-20%2B-339933.svg)](https://nodejs.org/)
 
@@ -560,7 +560,7 @@ Contributions are welcome — bug reports, provider fixes, docs, and board impro
 ### Repository layout
 
 ```text
-VERSION                         single version source (2.1.1)
+VERSION                         single version source (2.2.0)
 plugin.json / .claude-plugin/   agent manifests (Antigravity plugin.json; Claude Code plugin.json + marketplace.json)
 SKILL.md / skills/babysitter/   director playbooks (non-blocking, routing, model rules)
 CLAUDE.md                       contributor/agent engineering guide

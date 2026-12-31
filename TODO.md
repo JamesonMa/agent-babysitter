@@ -1,4 +1,4 @@
-# Agent Babysitter — Project TODO (v2.1.1 status)
+# Agent Babysitter — Project TODO (v2.2.0 status)
 
 Legend: `[x]` shipped & tested, `[~]` partially shipped, `[ ]` deferred.
 
@@ -54,7 +54,7 @@ Legend: `[x]` shipped & tested, `[~]` partially shipped, `[ ]` deferred.
 - [x] `scripts/install_agents.py` cross-agent installer: auto-detect, per-agent MCP config formats (JSON `mcpServers`, OpenCode, Codex TOML blocks, Zed context_servers, Claude plugin), skill copies, idempotent merges, `--list`, `--dry-run`, `--doctor` (MCP handshake verification).
 - [x] Thin `install.ps1` (PowerShell switch mapping incl. legacy `-Claude`) and `install.sh` wrappers.
 - [x] README rewritten with all install targets, model policy, updater, custom providers, board features.
-- [x] Plugin manifests in sync with `VERSION` (2.1.1) — Antigravity `plugin.json` and Claude Code `.claude-plugin/plugin.json` + `marketplace.json`.
+- [x] Plugin manifests in sync with `VERSION` (2.2.0) — Antigravity `plugin.json` and Claude Code `.claude-plugin/plugin.json` + `marketplace.json`.
 
 ## 6. Testing — DONE
 - [x] `tests/test_babysitter.py` — 38 tests (policy, modes, daemon, MCP e2e).
@@ -137,3 +137,7 @@ Legend: `[x]` shipped & tested, `[~]` partially shipped, `[ ]` deferred.
 - Terminal stream events extract normalized `usage` tokens/cost (Claude result, Codex turn.completed, OpenCode step_finish; cached-subset handling avoids double counting); unknown providers stay unknown.
 - Manager accumulates session usage totals + per-UTC-day buckets, exposes them in compact sessions, `_session_line`, status, swarm status, board drawer, and process result cards.
 - Config caps `session_token_cap`, `daily_token_cap`, `session_cost_cap`, `daily_cost_cap` (0 = unlimited) validated in `update_config` and enforced before spawn/send/swarm wake; refusals explain which cap was hit. README/CLAUDE updated; tests 246 passing.
+
+## 16. v2.2.0 — board process timeline, core toolset, usage ledger (Dec 31, 2026)
+- Includes sections 13–15: restructured process timeline UI, `BABYSITTER_TOOLSET=core` (8 tools, 5.9 KB schema), Antigravity plugin metadata/logo fixes, worker usage ledger with token/cost caps.
+- Tests: 246 passing (38 + 161 + 3 Python, 44 Node); headless Chrome verified process UI light/dark.
