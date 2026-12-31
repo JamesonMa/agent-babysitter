@@ -979,13 +979,20 @@ def install(selected: list[str], home: Path, python_exe: str, dry_run: bool = Fa
     return results
 
 
-def verify_mcp(python_exe: str, test_script: str, timeout: float = 15.0) -> tuple[bool, str]:
+def verify_mcp(
+    python_exe: str,
+    test_script: str,
+    timeout: float = 15.0,
+    extra_env: dict[str, str] | None = None,
+) -> tuple[bool, str]:
     """Run a minimal MCP stdio handshake against the installed server script."""
     if not Path(test_script).is_file():
         return False, f"server script missing: {test_script}"
     env = os.environ.copy()
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUNBUFFERED"] = "1"
+    if extra_env:
+        env.update(extra_env)
     init = {
         "jsonrpc": "2.0",
         "id": 1,
@@ -1075,6 +1082,22 @@ def _doctor_mcp_entry_problem(fmt: str, cfg_path: Path, server_name: str = "agen
     return ""
 
 
+def _mcp_config_env(fmt: str, cfg_path: Path, server_name: str) -> dict[str, str]:
+    """Read the environment block of one MCP server entry for a real handshake."""
+    if fmt == "toml":
+        return {}
+    data = _read_json(cfg_path)
+    key = "mcp" if fmt == "opencode" else ("context_servers" if fmt == "zed" else "mcpServers")
+    servers = data.get(key) if isinstance(data.get(key), dict) else {}
+    entry = servers.get(server_name)
+    if not isinstance(entry, dict):
+        return {}
+    raw = entry.get("environment") if fmt == "opencode" else entry.get("env")
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k): str(v) for k, v in raw.items() if isinstance(v, (str, int, float))}
+
+
 def doctor(selected: list[str], home: Path, python_exe: str) -> int:
     ok = True
     print(f"Python: {python_exe}")
@@ -1110,12 +1133,24 @@ def doctor(selected: list[str], home: Path, python_exe: str) -> int:
                     problems.append(problem)
         if spec["skill_rel"] and not _rel_home(home, spec["skill_rel"]).is_file():
             problems.append(f"skill missing: {_rel_home(home, spec['skill_rel'])}")
+        handshake = ""
+        if not problems and spec["tree_rel"] and Path(script_path).is_file():
+            extra_env: dict[str, str] = {}
+            if cfg_path and cfg_path.is_file():
+                fmt = "mcpServers" if spec["config_format"] == "claude-plugin" else spec["config_format"]
+                server_name = ANTIGRAVITY_SERVER_NAME if name == "antigravity" else "agent-babysitter"
+                extra_env = _mcp_config_env(fmt, cfg_path, server_name)
+            passed, msg = verify_mcp(python_exe, script_path, extra_env=extra_env or None)
+            if passed:
+                handshake = f" — {msg}"
+            else:
+                problems.append(f"MCP handshake failed: {msg}")
         if problems:
             ok = False
             print(f"[FAIL] {name}: " + "; ".join(problems))
         else:
             note = " (skill + manual MCP)" if not cfg_path else ""
-            print(f"[OK] {name}: configured at {dest}{note}")
+            print(f"[OK] {name}: configured at {dest}{note}{handshake}")
     return 0 if ok else 1
 
 

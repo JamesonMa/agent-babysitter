@@ -1920,6 +1920,17 @@ class McpV2Tests(unittest.TestCase):
         self.assertIn("Fire-and-forget", spawn["description"])
         self.assertIn("Do NOT call", tools["babysitter_wait"]["description"])
 
+    def test_core_skill_only_names_core_tools(self) -> None:
+        import babysitter_mcp as mcp_module
+        text = (PLUGIN_DIR / "skills" / "babysitter" / "SKILL.md").read_text(encoding="utf-8")
+        core_part, extras = text.split("## Full-toolset extras", 1)
+        mentioned = set(re.findall(r"babysitter_[a-z_]+", core_part))
+        core_names = set(mcp_module.CORE_TOOL_NAMES)
+        self.assertTrue(mentioned.issubset(core_names), mentioned - core_names)
+        self.assertEqual(core_names - mentioned, set())
+        self.assertIn("babysitter_providers", extras)
+        self.assertIn("babysitter_swarm", extras)
+
     def test_providers_tool_lists_all(self) -> None:
         res = self.client.call_tool("babysitter_providers", {"probe": False})
         names = {p["provider"] for p in res["providers"]}
@@ -3003,6 +3014,23 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("17 tools", msg)
         ok2, msg2 = installer_agents.verify_mcp(self.python, str(self.home / "missing.py"))
         self.assertFalse(ok2)
+
+    def test_antigravity_doctor_verifies_core_handshake(self) -> None:
+        self.assertEqual(self._run(["--home", str(self.home), "--agent", "antigravity", "--python", self.python]), 0)
+        cfg = json.loads(
+            (self.home / ".gemini/config/plugins/agent-babysitter/mcp_config.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(cfg["mcpServers"]["babysitter"]["env"]["BABYSITTER_TOOLSET"], "core")
+        buf = io.StringIO()
+        import contextlib
+        with contextlib.redirect_stdout(buf):
+            rc = installer_agents.main([
+                "--home", str(self.home), "--agent", "antigravity", "--doctor", "--python", self.python
+            ])
+        out = buf.getvalue()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("MCP ok: agent-babysitter", out)
+        self.assertIn("with 8 tools", out)
 
     def test_installer_scripts_are_thin_wrappers(self) -> None:
         sh = (PLUGIN_DIR / "scripts" / "install.sh").read_text(encoding="utf-8")

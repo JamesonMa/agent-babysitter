@@ -2,7 +2,7 @@
 
 [![Release](https://img.shields.io/github/v/release/JamesonMa/agent-babysitter?label=release)](https://github.com/JamesonMa/agent-babysitter/releases/latest)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-2.2.0-blue.svg)](VERSION)
+[![Version](https://img.shields.io/badge/version-2.2.1-blue.svg)](VERSION)
 [![Python](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/)
 [![Node](https://img.shields.io/badge/node-20%2B-339933.svg)](https://nodejs.org/)
 
@@ -338,7 +338,7 @@ Both talk to the same daemon, but their workers are isolated:
 
 **Non-blocking by design:** the director is instructed never to call `babysitter_wait` unless the user explicitly demands it — use `babysitter_inbox` instead.
 
-**Lean toolset for Metered directors:** set `BABYSITTER_TOOLSET=core` in the MCP server env to expose only the 8-tool delegate/check loop (`spawn`, `send`, `status`, `inbox`, `logs`, `stop`, `approvals`, `decide`) — ~5.9 KB of schema instead of ~13.5 KB. The installer sets this for Antigravity; `BABYSITTER_TOOLSET=full` (default) keeps all 17 tools.
+**Lean toolset for Metered directors:** set `BABYSITTER_TOOLSET=core` in the MCP server env to expose only the 8-tool delegate/check loop (`spawn`, `send`, `status`, `inbox`, `logs`, `stop`, `approvals`, `decide`) — ~5.9 KB of schema instead of ~13.5 KB. The installer sets this for Antigravity; the director playbook keeps its core workflow within those tools and lists the rest under full-toolset extras. `BABYSITTER_TOOLSET=full` (default) keeps all 17 tools. The installer doctor runs a real MCP handshake using each installed tree agent's configured env, so an Antigravity install is checked against the 8-tool core profile.
 
 **Worker usage ledger and caps:** terminal provider events (Claude `result`, Codex `turn.completed`, OpenCode `step_finish`) report token usage and cost when available; sessions accumulate totals plus a per-UTC-day bucket shown in `babysitter_status`, `babysitter_swarm` status, the board drawer, and result cards. Configure `session_token_cap`, `daily_token_cap`, `session_cost_cap`, `daily_cost_cap` via `babysitter_config` (0 = unlimited); caps are checked before each new prompt/DM and the refused turn reports the cap reached. Providers that do not report usage show unknown.
 
@@ -560,7 +560,7 @@ Contributions are welcome — bug reports, provider fixes, docs, and board impro
 ### Repository layout
 
 ```text
-VERSION                         single version source (2.2.0)
+VERSION                         single version source (2.2.1)
 plugin.json / .claude-plugin/   agent manifests (Antigravity plugin.json; Claude Code plugin.json + marketplace.json)
 SKILL.md / skills/babysitter/   director playbooks (non-blocking, routing, model rules)
 CLAUDE.md                       contributor/agent engineering guide
@@ -592,11 +592,11 @@ tests/                          Python + Node test suites
 
 ### Running tests
 
-246 tests (Python 3.13 / Node 24):
+248 tests (Python 3.13 / Node 24):
 
 ```bash
 python tests/test_babysitter.py     # 38 tests: policy, modes, daemon, MCP e2e
-python tests/test_v2.py             # 161 tests: providers/models, updater security, director scoping, inbox, installer, board assets, swarms
+python tests/test_v2.py             # 163 tests: providers/models, updater security, director scoping, inbox, installer, board assets, swarms
 python tests/test_swarm_http.py     # 3 tests: worker CLI over the real daemon HTTP surface
 node --test sidecars/board/state.test.mjs sidecars/board/daemon_api.test.mjs sidecars/board/board_v2.test.mjs sidecars/board/swarm_panel.test.mjs sidecars/board/process_view.test.mjs   # 44 tests
 ```

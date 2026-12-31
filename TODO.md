@@ -1,4 +1,4 @@
-# Agent Babysitter — Project TODO (v2.2.0 status)
+# Agent Babysitter — Project TODO (v2.2.1 status)
 
 Legend: `[x]` shipped & tested, `[~]` partially shipped, `[ ]` deferred.
 
@@ -54,13 +54,13 @@ Legend: `[x]` shipped & tested, `[~]` partially shipped, `[ ]` deferred.
 - [x] `scripts/install_agents.py` cross-agent installer: auto-detect, per-agent MCP config formats (JSON `mcpServers`, OpenCode, Codex TOML blocks, Zed context_servers, Claude plugin), skill copies, idempotent merges, `--list`, `--dry-run`, `--doctor` (MCP handshake verification).
 - [x] Thin `install.ps1` (PowerShell switch mapping incl. legacy `-Claude`) and `install.sh` wrappers.
 - [x] README rewritten with all install targets, model policy, updater, custom providers, board features.
-- [x] Plugin manifests in sync with `VERSION` (2.2.0) — Antigravity `plugin.json` and Claude Code `.claude-plugin/plugin.json` + `marketplace.json`.
+- [x] Plugin manifests in sync with `VERSION` (2.2.1) — Antigravity `plugin.json` and Claude Code `.claude-plugin/plugin.json` + `marketplace.json`.
 
 ## 6. Testing — DONE
 - [x] `tests/test_babysitter.py` — 38 tests (policy, modes, daemon, MCP e2e).
-- [x] `tests/test_v2.py` — 161 tests (routing, providers, updater, inbox/webhook, stress 120 tasks, installer all agents/doctor, board assets/contrast, swarms, MCP config scopes).
+- [x] `tests/test_v2.py` — 163 tests (routing, providers, updater, inbox/webhook, stress 120 tasks, installer all agents/doctor, board assets/contrast, swarms, MCP config scopes).
 - [x] `tests/test_swarm_http.py` — 3 tests (worker CLI over the real daemon HTTP surface).
-- [x] Node tests — 44 tests (`state.test.mjs`, `daemon_api.test.mjs`, `board_v2.test.mjs`, `swarm_panel.test.mjs`, `process_view.test.mjs`). Total: 246 tests (38 + 161 + 3 + 44).
+- [x] Node tests — 44 tests (`state.test.mjs`, `daemon_api.test.mjs`, `board_v2.test.mjs`, `swarm_panel.test.mjs`, `process_view.test.mjs`). Total: 248 tests (38 + 163 + 3 + 44).
 - [x] Repeated full runs green; compile/syntax checks green.
 - [x] Real browser verification of the board via headless Chrome (light/dark at-rest computed styles, screenshots, theme persistence, keyboard nav, approve, update install, logs, legend, search).
 
@@ -140,4 +140,10 @@ Legend: `[x]` shipped & tested, `[~]` partially shipped, `[ ]` deferred.
 
 ## 16. v2.2.0 — board process timeline, core toolset, usage ledger (Dec 31, 2026)
 - Includes sections 13–15: restructured process timeline UI, `BABYSITTER_TOOLSET=core` (8 tools, 5.9 KB schema), Antigravity plugin metadata/logo fixes, worker usage ledger with token/cost caps.
-- Tests: 246 passing (38 + 161 + 3 Python, 44 Node); headless Chrome verified process UI light/dark.
+- Tests: 248 passing (38 + 163 + 3 Python, 44 Node); headless Chrome verified process UI light/dark.
+
+## 17. v2.2.1 — Antigravity core-skill alignment + doctor handshake (Dec 31, 2026)
+- `skills/babysitter/SKILL.md` core workflow references only the 8 core tools; full-toolset extras (providers/model/switch_model/set_mode/discover/update/config/swarm/wait) moved to a clearly marked section for full-profile agents.
+- Antigravity `plugin.json` suggested prompts use only core-tool actions.
+- Installer doctor now runs a real MCP handshake using each installed tree agent's configured env; Antigravity must report the 8-tool core profile.
+- Tests: 248 passing (38 + 163 + 3 Python, 44 Node).
